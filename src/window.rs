@@ -8,6 +8,98 @@ use egui::viewport::{ViewportBuilder, WindowLevel};
 use crate::config::{Config, Layer};
 use crate::menu;
 
+// ── 系统级关闭钩子（2026-12）──
+//
+// 为什么需要：eframe 0.36 对**最小化**窗口只跑 `App::logic`、不跑 `App::ui`。
+// 而 Win32 的 WM_CLOSE 会被 eframe 直接处理成「关闭根视口」——最小化状态下从任务栏
+// 关窗口会**直接退出进程**（旧实现实测：卡片一起消失，设置里的「驻留托盘」形同虚设）。
+// 这里在窗口过程里把 WM_CLOSE 吞掉并置标记，由 app 的 logic 按设置决定：
+// 收进托盘 / 5 秒二次确认 / 明确退出。退出时 eframe 走的是销毁窗口而不是 WM_CLOSE，
+// 所以不会把「真的想退出」也吞掉。
+const WM_CLOSE_MSG: u32 = 0x0010;
+const CLOSE_HOOK_ID: usize = 0x1DE9; // 本进程内唯一即可
+static CLOSE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 关闭时立刻唤醒一帧（不然要等下一次 2s 节拍才能处理关闭，体感像「按了没反应」）
+static CLOSE_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+/// 有没有人按过窗口关闭（取走即清）。
+pub fn take_close_requested() -> bool {
+    CLOSE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 关闭钩子的窗口过程：只认 `WM_CLOSE`，吞掉并置标记；其它消息原样往下传。
+pub unsafe extern "system" fn close_hook_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    umsg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    _uidsubclass: usize,
+    _dwrefdata: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    if umsg == WM_CLOSE_MSG {
+        CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ctx) = CLOSE_CTX.get() {
+            ctx.request_repaint();
+        }
+        return 0;
+    }
+    windows_sys::Win32::UI::Shell::DefSubclassProc(hwnd, umsg, wparam, lparam)
+}
+
+/// 给面板窗口挂关闭钩子（幂等：同一 hwnd 重复调用 = 无操作；换窗口要重挂）。
+/// 返回 true = 钩子已生效（调用方只在成功时缓存句柄；失败下一帧会重试）。
+pub fn install_close_hook(hwnd: isize, ctx: &egui::Context) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let _ = CLOSE_CTX.set(ctx.clone());
+    unsafe {
+        let ok = windows_sys::Win32::UI::Shell::SetWindowSubclass(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            Some(close_hook_proc),
+            CLOSE_HOOK_ID,
+            0,
+        );
+        if ok == 0 {
+            eprintln!("[close] SetWindowSubclass FAILED hwnd={hwnd}（下一帧重试）");
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// 某个屏幕坐标（物理像素）所在显示器的工作区（物理像素）。
+///
+/// 托盘菜单定位用：多屏 / 任务栏在左侧或顶部 / 高 DPI 时，只按「面板所在屏的宽高」
+/// 钳制会把菜单算到别的屏甚至屏外。`MonitorFromPoint` 的 `MONITOR_DEFAULTTONEAREST`
+/// 保证任何坐标都能落到某块屏上（虚拟桌面之外也一样）。
+pub fn work_area_for_point(x_px: f32, y_px: f32) -> Option<egui::Rect> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let pt = windows_sys::Win32::Foundation::POINT {
+        x: x_px.round() as i32,
+        y: y_px.round() as i32,
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+        let r = mi.rcWork;
+        Some(egui::Rect::from_min_max(
+            egui::pos2(r.left as f32, r.top as f32),
+            egui::pos2(r.right as f32, r.bottom as f32),
+        ))
+    }
+}
+
 /// 任务栏显隐：`WS_EX_TOOLWINDOW`（不进任务栏 / 不进 Alt+Tab）
 /// 与 `WS_EX_APPWINDOW`（强制进任务栏）这两位，数值和 Win32 一致。
 const WS_EX_TOOLWINDOW_BIT: isize = 0x0000_0080;
@@ -73,16 +165,38 @@ pub const MAIN_TITLE: &str = "Lexideck 词卡看板";
 /// 托盘右键菜单窗口的标题（自检脚本按它找窗口；每帧的「别进任务栏」自查也用它）
 pub const MENU_TITLE: &str = "Lexideck 托盘菜单";
 
-// 最近一次 WM_TOUCH 触点数据：(hwnd, x, y)，x/y 是**屏幕**物理像素。
+// 最近一次「主触点」数据：(hwnd, x, y, 序号, 时刻)，x/y 是**屏幕**物理像素。
 // 触点的屏幕坐标是消息里自带的，与窗口位置无关 —— 这正是拖拽要的"原子"数据源。
 // （对比：窗口内坐标 = 屏幕坐标 − 窗口位置，窗口一动读数就反向变化，再混上更新
 // 滞后就会自激振荡：真机实测手指横拖 48px、窗口乱跳 ±100px。）
+//
+// 2026-12 起多存了「序号」与「时刻」：
+//   · 序号：谁最新（多指 / 鼠标+触屏同时动时，永远取最近移动的那一根，不会被
+//     别的窗口上的手指覆盖成 None 让拖拽冻住）；
+//   · 时刻：陈旧的样本不能拿来当拖拽锚点（旧实现会拿上次触摸的旧位置，
+//     表现为「一按下窗口就跳」）。
 thread_local! {
-    static LAST_TOUCH: std::cell::Cell<Option<(isize, f32, f32)>> =
-        const { std::cell::Cell::new(None) };
+    static LAST_TOUCH: std::cell::Cell<Option<TouchSample>> = const { std::cell::Cell::new(None) };
 }
 
-/// 触点数据要与窗口对得上才可用（别的窗口上的触摸不能拿来拖本窗口）
+/// 一次主触点采样。`id` = 指针 id / 触点 cId（只用于诊断与去重）。
+#[derive(Clone, Copy)]
+struct TouchSample {
+    hwnd: isize,
+    x: f32,
+    y: f32,
+    id: u32,
+    at: std::time::Instant,
+}
+
+/// 样本还能不能当「当前触点」用：超过这么久没更新就视为手指已经离开。
+/// 200ms 足够覆盖帧间隔（空闲约 2s 一帧，但拖拽时会连续来消息），又不会拿旧坐标去跳窗。
+const TOUCH_SAMPLE_TTL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 触点数据要与窗口对得上才可用（别的窗口上的触摸不能拿来拖本窗口）。
+/// 只在单测里用：运行时走 [`last_touch_screen_px`]（带新鲜度）与
+/// [`last_touch_screen_px_any`]（取锚点），两者内部用 [`sample_usable`]。
+#[cfg(test)]
 fn pick_touch(hwnd: isize, stored: Option<(isize, f32, f32)>) -> Option<egui::Pos2> {
     match stored {
         Some((h, x, y)) if h == hwnd && hwnd != 0 => Some(egui::pos2(x, y)),
@@ -90,16 +204,58 @@ fn pick_touch(hwnd: isize, stored: Option<(isize, f32, f32)>) -> Option<egui::Po
     }
 }
 
-/// 本窗口最近一次触点的屏幕位置（物理像素）；最近一次触点不是本窗口的 = None
+/// 样本可用性判定（纯函数，好测）：窗口要对得上，且不能太旧。
+fn sample_usable(hwnd: isize, sample_hwnd: isize, age_ms: u128) -> bool {
+    hwnd != 0 && sample_hwnd == hwnd && age_ms <= TOUCH_SAMPLE_TTL.as_millis()
+}
+
+/// 本窗口最近一次触点的屏幕位置（物理像素）；最近一次触点不是本窗口的、或太旧 = None
 pub fn last_touch_screen_px(hwnd: isize) -> Option<egui::Pos2> {
-    pick_touch(hwnd, LAST_TOUCH.with(|c| c.get()))
+    let s = LAST_TOUCH.with(|c| c.get())?;
+    if !sample_usable(hwnd, s.hwnd, s.at.elapsed().as_millis()) {
+        return None;
+    }
+    Some(egui::pos2(s.x, s.y))
+}
+
+/// 本窗口最近一次触点的屏幕位置，**不看新鲜度**（取拖拽起点用：那一刻手指刚按下，
+/// 但事件/帧的时序可能有几十毫秒抖动，放宽比漏取好）。
+pub fn last_touch_screen_px_any(hwnd: isize) -> Option<egui::Pos2> {
+    let s = LAST_TOUCH.with(|c| c.get())?;
+    if hwnd == 0 || s.hwnd != hwnd {
+        return None;
+    }
+    Some(egui::pos2(s.x, s.y))
 }
 
 const WM_TOUCH: u32 = 0x0240;
 const TOUCH_HOOK_ID: usize = 0x1DE5; // 子类 ID，本进程内唯一即可
 
-/// 触摸钩子：只**读** WM_TOUCH 的屏幕坐标留档，不消费消息
+/// 记录一次主触点（只认窗口对得上的、且坐标是有限数的样本）。
+fn store_touch(hwnd: isize, x: f32, y: f32, id: u32) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    LAST_TOUCH.with(|c| {
+        c.set(Some(TouchSample {
+            hwnd,
+            x,
+            y,
+            id,
+            at: std::time::Instant::now(),
+        }))
+    });
+}
+
+/// 触摸钩子：只**读** WM_TOUCH / WM_POINTER 的屏幕坐标留档，不消费消息
 /// （DefSubclassProc 往下传，winit 照常收触摸、egui 照常出指针事件）。
+///
+/// 2026-12 修正：
+///   · WM_TOUCH 读**全部**触点并优先取「主触点」（TOUCHEVENTF_PRIMARY），
+///     旧实现只读第 1 个触点，多指时可能取到边缘/辅助触点；
+///   · WM_POINTER 接受 **触摸与笔**（PT_TOUCH | PT_PEN）——教室一体机常用笔；
+///     旧实现只认 PT_TOUCH，用笔拖窗口时会走触摸分支却拿不到样本，窗口不动或乱跳；
+///   · WM_POINTER 常量值与 Windows 头文件对齐（UP=0x0247、UPDATE=0x0245、DOWN=0x0246）。
 unsafe extern "system" fn touch_hook_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     umsg: u32,
@@ -109,38 +265,66 @@ unsafe extern "system" fn touch_hook_proc(
     _dwrefdata: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_INFO};
-    use windows_sys::Win32::UI::Input::Touch::{GetTouchInputInfo, TOUCHINPUT};
+    use windows_sys::Win32::UI::Input::Touch::{
+        GetTouchInputInfo, TOUCHEVENTF_PRIMARY, TOUCHINPUT,
+    };
     if umsg == WM_TOUCH {
         let count = (wparam & 0xFFFF) as u32; // 低字 = 触点数量
-        if count > 0 {
-            let mut ti = TOUCHINPUT::default();
+        if count > 0 && count <= 64 {
+            let mut buf = [TOUCHINPUT::default(); 64];
             let cb = std::mem::size_of::<TOUCHINPUT>() as i32;
-            if GetTouchInputInfo(lparam as _, 1, &mut ti, cb) != 0 {
+            if GetTouchInputInfo(lparam as _, count, buf.as_mut_ptr(), cb) != 0 {
+                // 优先主触点；没有标记主触点就取第一个
+                let pick = buf[..count as usize]
+                    .iter()
+                    .find(|ti| ti.dwFlags & TOUCHEVENTF_PRIMARY != 0)
+                    .unwrap_or(&buf[0]);
                 // 单位是百分之一像素；坐标系是屏幕（不掺窗口位置、天然免疫移动滞后）
-                let px = ti.x as f32 / 100.0;
-                let py = ti.y as f32 / 100.0;
-                LAST_TOUCH.with(|c| c.set(Some((hwnd as isize, px, py))));
+                store_touch(
+                    hwnd as isize,
+                    pick.x as f32 / 100.0,
+                    pick.y as f32 / 100.0,
+                    pick.dwID,
+                );
             }
+            // 注意：CloseTouchInputHandle 由 winit 在 DefSubclassProc 之后负责，
+            // 这里只读、不消费，绝不能自己关掉句柄。
         }
     }
-    // 触摸实际走的是 WM_POINTER（PT_TOUCH）线（本机实测；winit 开着 mouse-in-pointer）。
-    // WM_TOUCH 那路留着当双保险 —— 两台机制哪台先响都行，都是屏幕坐标。
+    // 触摸/笔实际多走 WM_POINTER 线（本机实测；winit 开着 mouse-in-pointer）。
+    // WM_TOUCH 那路留着当双保险 —— 两套机制哪套先响都行，都是屏幕坐标。
     if umsg == WM_POINTERDOWN || umsg == WM_POINTERUPDATE || umsg == WM_POINTERUP {
         let id16 = (wparam & 0xFFFF) as u32;
-        let mut pi = unsafe { std::mem::zeroed::<POINTER_INFO>() };
-        if GetPointerInfo(id16, &mut pi) != 0 && pi.pointerType == PT_TOUCH {
-            let px = pi.ptPixelLocation.x as f32;
-            let py = pi.ptPixelLocation.y as f32;
-            LAST_TOUCH.with(|c| c.set(Some((hwnd as isize, px, py))));
+        // wParam 高字是 POINTER_MESSAGE_FLAG_*：**PRIMARY = 0x2000**（8192）；
+        // 注意别用 0x0010——那是 FIRSTBUTTON（普通触摸也会置位），
+        // 用错的话第二根手指/手掌会把拖拽的采样位置抢走，窗口在两指之间来回跳。
+        // 只认主触点（或同一根指针的后续样本）。
+        let flags = ((wparam >> 16) & 0xFFFF) as u32;
+        let primary = flags & 0x2000 != 0;
+        let mut pi = std::mem::zeroed::<POINTER_INFO>();
+        if GetPointerInfo(id16, &mut pi) != 0
+            && (pi.pointerType == PT_TOUCH || pi.pointerType == PT_PEN)
+        {
+            let same_pointer = LAST_TOUCH
+                .with(|c| c.get())
+                .is_some_and(|s| s.id == pi.pointerId);
+            if primary || same_pointer {
+                let px = pi.ptPixelLocation.x as f32;
+                let py = pi.ptPixelLocation.y as f32;
+                store_touch(hwnd as isize, px, py, pi.pointerId);
+            }
         }
     }
     windows_sys::Win32::UI::Shell::DefSubclassProc(hwnd, umsg, wparam, lparam)
 }
 
-const WM_POINTERDOWN: u32 = 0x0245;
-const WM_POINTERUPDATE: u32 = 0x0246;
+// 与 Windows 头文件对齐：WM_POINTERUPDATE=0x0245、WM_POINTERDOWN=0x0246、WM_POINTERUP=0x0247
+// （旧实现把 UPDATE/DOWN 写反了；虽然三支逻辑一样不影响结果，但会误导后续按阶段处理的代码）
+const WM_POINTERUPDATE: u32 = 0x0245;
+const WM_POINTERDOWN: u32 = 0x0246;
 const WM_POINTERUP: u32 = 0x0247;
 const PT_TOUCH: i32 = 0x00000002; // POINTER_INFO.pointerType 是 i32
+const PT_PEN: i32 = 0x00000003;
 
 /// 给窗口挂触摸钩子（幂等：重复调用 = 无操作，可以直接每帧调；窗口销毁钩子自动消失）
 pub fn ensure_touch_hook(hwnd: isize) {
@@ -263,10 +447,14 @@ pub fn touch_should_be_registered(passthrough: bool) -> bool {
     !passthrough
 }
 
-/// 让卡片的触摸注册状态与穿透开关保持一致（每帧自查自纠，成本一次 Win32 查询）。
+/// 让卡片/面板的触摸注册状态与期望保持一致（每帧自查自纠，成本一次 Win32 查询）。
+///
 /// 卡片窗口在隐藏后重新显示时会被**重建**（重建 = winit 又把它注册进触摸），
 /// 所以和 `ensure_no_taskbar_hwnd` 同理，每帧纠正一次而不是只在切开关时设一次。
-/// 句柄由调用方查一次传进来（见 app::draw_floats）。
+/// 面板也走这里（固定 `passthrough=false`）：winit 只在建窗那一刻按
+/// `SM_DIGITIZER` 决定要不要注册，一体机开机早期 / 驱动重启后可能漏掉，
+/// 漏掉的话手工拖拽只能靠 WM_POINTER 兜着，点击也要走鼠标提升。
+/// 句柄由调用方查一次传进来（见 app::draw_floats / control::draw）。
 pub fn ensure_touch_state_hwnd(hwnd: isize, passthrough: bool) {
     use windows_sys::Win32::UI::Input::Touch::{
         IsTouchWindow, RegisterTouchWindow, UnregisterTouchWindow, TWF_WANTPALM,
@@ -282,15 +470,38 @@ pub fn ensure_touch_state_hwnd(hwnd: isize, passthrough: bool) {
         if registered == want {
             return; // 已经是对的状态，省掉一次写
         }
-        if want {
-            RegisterTouchWindow(h, TWF_WANTPALM);
+        // 注：TWF_WANTPALM 在部分驱动上是「掌拒关 / 低延迟」的语义；保持原选择不动，
+        // 换成 0 会让一体机上的落笔更迟钝（没有真机验证过，不贸然改）。
+        let _ = if want {
+            RegisterTouchWindow(h, TWF_WANTPALM)
         } else {
-            UnregisterTouchWindow(h);
-        }
+            UnregisterTouchWindow(h)
+        };
     }
 }
 
-/// 主窗口（控制面板）—— 可缩放，触摸屏也能拉；最小尺寸保证四板块都排得下
+/// 让软键盘（触摸键盘 / 屏幕键盘）弹出来。
+///
+/// 为什么需要：`egui` 的搜索框是自绘画布控件，没有原生 EDIT 控件，
+/// Windows 的「点输入框自动弹触摸键盘」(TSF/UIA) 那条路走不到它这里。
+/// 教室一体机常常只有触摸没有实体键盘，没有这个按钮就完全没法输入。
+/// 先试 Win10/11 的触摸键盘 `tabtip.exe`，不行退回 `osk.exe`（老系统 / 精简镜像）。
+/// 两个都失败就静默返回 false（界面提示由调用方决定）。
+pub fn show_touch_keyboard() -> bool {
+    use std::process::Command;
+    // tabtip 有单实例特性：已在跑时再启动会立刻退出，但键盘本来就在，所以不算失败。
+    let try_launch =
+        |exe: &str| -> bool { Command::new(exe).spawn().map(|_| true).unwrap_or(false) };
+    // 系统盘路径（不查 PATH，避免误启动同名程序）
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let tabtip = format!("{sys}\\System32\\tabtip.exe");
+    if std::path::Path::new(&tabtip).exists() && try_launch(&tabtip) {
+        return true;
+    }
+    try_launch("osk.exe")
+}
+
+/// 主窗口（控制面板）—— 可缩放，最小尺寸保证四板块都排得下
 pub fn main_options(cfg: &Config) -> eframe::NativeOptions {
     let mut opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -457,6 +668,22 @@ mod tests {
         assert_eq!(pick_touch(7, Some((9, 100.0, 50.0))), None);
         assert_eq!(pick_touch(0, Some((0, 1.0, 2.0))), None);
         assert_eq!(pick_touch(7, None), None);
+    }
+
+    /// 触点样本的可用性：窗口要对得上，且不能太旧（旧样本会把窗口「拽」到上次的位置）
+    #[test]
+    fn touch_sample_freshness() {
+        assert!(sample_usable(7, 7, 0), "刚采的样本可用");
+        assert!(
+            sample_usable(7, 7, TOUCH_SAMPLE_TTL.as_millis()),
+            "刚好在有效期内"
+        );
+        assert!(
+            !sample_usable(7, 7, TOUCH_SAMPLE_TTL.as_millis() + 1),
+            "过期样本不可用"
+        );
+        assert!(!sample_usable(7, 9, 0), "别的窗口的样本不可用");
+        assert!(!sample_usable(0, 0, 0), "句柄 0 永远不可用");
     }
 
     /// 穿透与触摸注册的关系：穿透开 = 卡片退出触摸注册（触摸才能漏下去）；

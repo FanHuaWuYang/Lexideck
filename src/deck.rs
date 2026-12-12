@@ -182,6 +182,32 @@ impl Entry {
         }
     }
 
+    /// 一句话预览：冲突弹窗里「两边到底差在哪」用。
+    ///
+    /// `summary()` 只给计数（"1 个义项"）：两条例义内容不同、条数相同时，两行文字会
+    /// 一模一样，用户根本没法判断该不该替换（评审发现的可用性缺陷）。
+    /// 这里给第一条释义本身（带词性），内容更多时再补一句计数摘要。
+    pub fn preview(&self) -> String {
+        let first = self
+            .senses
+            .first()
+            .map(|s| {
+                let (pos, m) = (s.pos.trim(), s.meaning.trim());
+                if pos.is_empty() {
+                    m.to_string()
+                } else {
+                    format!("{pos} {m}")
+                }
+            })
+            .filter(|s| !s.is_empty());
+        let n = self.senses.len();
+        match first {
+            Some(f) if n <= 1 => f,
+            Some(f) => format!("{f} …（{}）", self.summary()),
+            None => self.summary(),
+        }
+    }
+
     /// 把所有区块拼接成一段可比对的文本（判断两份词条内容是否相同）
     fn fingerprint(&self) -> String {
         let mut s = String::new();
@@ -778,6 +804,44 @@ mod tests {
         assert!(parse_date("2026-02-29").is_none());
         assert!(parse_date("2026-13-01").is_none());
         assert!(parse_date("2026-1-1").is_none());
+    }
+
+    /// 冲突弹窗对比行：要给**内容**，不能只给计数（"1 个义项"两行会一模一样）
+    #[test]
+    fn entry_preview_shows_content_not_just_counts() {
+        let one = Entry {
+            word: "seek".into(),
+            senses: vec![Sense {
+                pos: "v.".into(),
+                meaning: "寻找".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(one.preview(), "v. 寻找");
+
+        let two = Entry {
+            senses: vec![
+                Sense {
+                    pos: "v.".into(),
+                    meaning: "寻找".into(),
+                },
+                Sense {
+                    pos: "n.".into(),
+                    meaning: "寻求".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let p = two.preview();
+        assert!(p.starts_with("v. 寻找"), "{p}");
+        assert!(p.contains("2 个义项"), "多义项要补一句计数：{p}");
+
+        // 没有义项（理论上的空条目）回退到 summary，不能是空串
+        let empty = Entry {
+            word: "x".into(),
+            ..Default::default()
+        };
+        assert!(!empty.preview().is_empty());
     }
 
     #[test]

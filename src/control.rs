@@ -214,13 +214,26 @@ pub fn plan_key(word: &str, r: &Range) -> String {
     )
 }
 
-/// 冲突弹窗的四个选择
+/// 冲突弹窗的处理方式
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ConflictChoice {
     Skip,
     Replace,
     SkipAll,
     ReplaceAll,
+}
+
+impl ConflictChoice {
+    /// 界面选择 → 导入会话的选择。抽成纯函数：
+    /// 弹窗按钮的接线在 CI 里点不到，至少让这层映射有单测（评审建议）。
+    pub fn to_import(self) -> crate::import::Choice {
+        match self {
+            ConflictChoice::Skip => crate::import::Choice::Skip,
+            ConflictChoice::Replace => crate::import::Choice::Replace,
+            ConflictChoice::SkipAll => crate::import::Choice::SkipAll,
+            ConflictChoice::ReplaceAll => crate::import::Choice::ReplaceAll,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -255,6 +268,12 @@ pub struct ControlResult {
     pub toggle_expand: Option<String>,
     pub resolve: Option<ConflictChoice>,
     pub dismiss_dialog: bool,
+    /// 放弃本次导入（冲突弹窗的「取消导入」/ ESC）：主库不动，已做的选择作废
+    pub cancel_import: bool,
+    /// 设置页「重试托盘图标」：app 清掉坏图标、立刻重建一次
+    pub retry_tray: bool,
+    /// 词表页「键盘」按钮：弹出 Windows 触摸键盘（自绘输入框不会自动弹）
+    pub show_keyboard: bool,
     pub exit: bool,
     pub confirm_arm: bool,
     pub minimize: bool,
@@ -341,6 +360,8 @@ pub struct Ctx<'a> {
     pub warns: &'a [String],
     pub import: &'a ImportCtx<'a>,
     pub confirm_exit: bool,
+    /// 托盘图标当前是否确认可用（app 缓存值）。设置页用它提示「托盘不可用时关闭=退出」。
+    pub tray_ready: bool,
 }
 
 pub fn draw(
@@ -362,6 +383,9 @@ pub fn draw(
     // 触摸钩子：读 WM_TOUCH 屏幕坐标（幂等，每帧确保；窗口重建也纠得回来）
     let top_hwnd = window::find_window_by_title(window::MAIN_TITLE);
     window::ensure_touch_hook(top_hwnd);
+    // 面板的触摸注册自查自纠（面板永不穿透）。winit 只在建窗那一刻按 SM_DIGITIZER
+    // 决定注册，漏掉的话触摸拖拽只剩 WM_POINTER 兜底，点击也要走鼠标提升。
+    window::ensure_touch_state_hwnd(top_hwnd, false);
 
     // ── 顶栏 ──
     let top = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), full.top() + TOP_H));
@@ -371,7 +395,8 @@ pub fn draw(
         // 锚点 = 窗口位置（全程不变）；起点 = 最近一次触点的屏幕位置。
         // 之后纯靠 WM_TOUCH 的屏幕坐标推进，不掺窗口内坐标、不与窗口移动互相污染
         // （见 window::last_touch_screen_px 的说明）。
-        panel.drag_from = window::pos_now_px(top_hwnd).zip(window::last_touch_screen_px(top_hwnd));
+        panel.drag_from =
+            window::pos_now_px(top_hwnd).zip(window::last_touch_screen_px_any(top_hwnd));
         panel.drag_by_touch = ui.input(|i| i.any_touches());
     }
     if drag.dragged() {
@@ -739,11 +764,37 @@ fn words_tab(
         let inner = rect.shrink2(egui::vec2(10.0, 6.0));
         let te = egui::TextEdit::singleline(&mut panel.search)
             .hint_text(crate::lang::l("搜索单词或释义…"))
-            .desired_width(inner.width())
+            .desired_width(inner.width() - 38.0)
             .frame(egui::Frame::NONE)
             .font(FontId::proportional(13.0))
             .text_color(sk().txt);
         ui.put(inner, te);
+        // 软键盘按钮：自绘的 egui 输入框不会让 Windows 自动弹触摸键盘
+        // （没有原生 EDIT 控件 / TSF 文本服务），一体机没有实体键盘时靠这个键。
+        let kb_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 36.0, rect.top() + 2.0),
+            egui::vec2(32.0, 32.0),
+        );
+        let kb = ui.interact(kb_rect, ui.id().with("kb"), egui::Sense::click());
+        let kb_on = kb.hovered() || kb.is_pointer_button_down_on();
+        ui.painter().rect_filled(
+            kb_rect,
+            CornerRadius::ZERO,
+            if kb_on { sk().btn_hover } else { sk().card },
+        );
+        ui.painter().text(
+            kb_rect.center(),
+            Align2::CENTER_CENTER,
+            crate::lang::l("键盘"),
+            FontId::proportional(11.0),
+            if kb_on { sk().txt } else { sk().txt3 },
+        );
+        let kb_resp = kb.on_hover_text(crate::lang::l(
+            "弹出 Windows 触摸键盘（一体机没有实体键盘时用）",
+        ));
+        if kb_resp.clicked() {
+            r.show_keyboard = true;
+        }
         ui.add_space(10.0);
         for (f, label) in [
             (WordFilter::All, "全部"),
@@ -1186,6 +1237,23 @@ fn settings_body(
         }
     });
     ui.add_space(10.0);
+    // 托盘不可用要**明说**：此时「关闭窗口时：驻留托盘」实际会按「退出」处理（点两次 ✕ 退出）
+    if cfg.close_action == CloseAction::Tray && !cx.tray_ready {
+        callout(
+            ui,
+            crate::lang::l(
+                "托盘当前不可用（图标没能注册）：关闭面板会变成「直接退出」。\
+                 把程序放到普通文件夹后点「重试托盘图标」；仍不行就切换成「直接退出」，避免误以为驻留。",
+            ),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if sq_btn(ui, "重试托盘图标", true) {
+                r.retry_tray = true;
+            }
+        });
+        ui.add_space(10.0);
+    }
     ui.horizontal(|ui| {
         if sq_btn_danger_icon(ui, "exit", "退出 Lexideck", true) {
             r.quit_now = true;
@@ -1517,6 +1585,8 @@ fn dialogs(ui: &mut egui::Ui, cx: &Ctx, r: &mut ControlResult) {
                         ui.add_space(6.0);
                         cmp_line(ui, "这份文件", new);
                         ui.add_space(18.0);
+                        // 五种处理方式（从左到右：取消 → 全部跳过 → 全部替换 → 跳过 → 替换）。
+                        // 「替换」是金色主按钮，放最右（Windows 对话框惯例：默认动作靠右）。
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if gold_button(ui, None, "替换") {
                                 r.resolve = Some(ConflictChoice::Replace);
@@ -1533,11 +1603,15 @@ fn dialogs(ui: &mut egui::Ui, cx: &Ctx, r: &mut ControlResult) {
                             if sq_btn(ui, "全部跳过", true) {
                                 r.resolve = Some(ConflictChoice::SkipAll);
                             }
+                            ui.add_space(16.0);
+                            if sq_btn(ui, "取消导入", true) {
+                                r.cancel_import = true;
+                            }
                         });
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(crate::lang::tf(
-                                "「全部」= 本次导入剩下的 {n} 条不再逐条询问",
+                                "「全部」= 对本次剩下的 {n} 条沿用同一选择；「取消导入」= 放弃本次导入，主库不动（也可以按 ESC）",
                                 &[("n", &(n - i))],
                             ))
                             .size(12.0)
@@ -1566,11 +1640,12 @@ fn cmp_line(ui: &mut egui::Ui, who: &str, text: &str) {
         FontId::proportional(12.5),
         sk().txt3,
     );
-    p.text(
-        egui::pos2(rect.left() + 84.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(12.5),
+    // 释义可能很长（有的词条一条释义就是半句话）：截断到弹窗内，别画出去
+    let max_w = (rect.right() - 12.0 - (rect.left() + 84.0)).max(0.0);
+    let g = ellipsize(p, text, FontId::proportional(12.5), sk().txt, max_w);
+    p.galley(
+        egui::pos2(rect.left() + 84.0, rect.center().y - g.size().y / 2.0),
+        g,
         sk().txt,
     );
 }
@@ -3346,6 +3421,7 @@ mod tests {
             warns,
             import,
             confirm_exit: false,
+            tray_ready: true,
         }
     }
 
@@ -3827,6 +3903,17 @@ mod tests {
         let mut panel = PanelState::default();
         let n = render(PanelTab::Words, &cx, &rows, &mut cfg, &mut panel);
         assert!(n > 50, "格式错误弹窗没画出来");
+    }
+
+    /// 冲突弹窗的处理方式映射：四种选择都必须一一对应到导入会话（按钮接线不可点测，
+    /// 这层映射至少要有单测，评审记录过「弹窗只有四个选项、没有取消」）
+    #[test]
+    fn conflict_choice_maps_to_import_choice() {
+        use crate::import::Choice as I;
+        assert_eq!(ConflictChoice::Skip.to_import(), I::Skip);
+        assert_eq!(ConflictChoice::Replace.to_import(), I::Replace);
+        assert_eq!(ConflictChoice::SkipAll.to_import(), I::SkipAll);
+        assert_eq!(ConflictChoice::ReplaceAll.to_import(), I::ReplaceAll);
     }
 
     /// 窄窗口（最小尺寸 720×460）下四个板块都要画得出来，不能越界 panic

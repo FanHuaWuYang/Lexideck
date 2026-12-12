@@ -150,10 +150,10 @@ pub struct LexideckApp {
     placed: bool,
     applied_theme: Option<ThemeKind>,
     confirm_exit: bool,
-    // ── 托盘（P3a）──
-    /// 托盘句柄（第一帧懒创建；建不起来时为 None，关闭行为退化成「直接退出」）
+    // ── 托盘（P3a；2026-12 重构见 tray.rs 文件头）──
+    /// 托盘句柄（第一帧懒创建；建不起来时为 None，关闭行为按「退出」处理）
     tray: Option<tray::Tray>,
-    /// 托盘创建尝试过几次（失败会重试，见 tray_tick）
+    /// 托盘创建尝试过几次（失败会重试，见 tray_tick；成功后清零）
     tray_attempts: u32,
     /// 下一次允许重试的时刻（None = 还没试过，立刻可试）
     tray_next_try: Option<Instant>,
@@ -161,16 +161,30 @@ pub struct LexideckApp {
     tray_check_at: Option<Instant>,
     /// 这轮自检已经查了几次（外壳确认之前最多查 TRAY_CHECK_MAX 次）
     tray_check_tries: u32,
-    /// 托盘低频复检的下一次时刻（None = 没排期；面板露着时每 TRAY_RECHECK_GAP 查一次，见 tray_tick）
+    /// 托盘低频复检的下一次时刻（None = 没排期；每 TRAY_RECHECK_GAP 查一次，
+    /// **与面板是否可见无关** —— 面板藏在托盘里时恰恰最需要复检，见 tray_tick）
     tray_recheck_at: Option<Instant>,
-    /// 面板窗口当前是否可见（自己维护：ViewportInfo 里拿不到 Visible(false) 的状态）
+    /// 托盘图标当前是否确认可用（缓存值：自检/复检/关窗前的现查会更新它）。
+    /// 设置页用它提示「托盘不可用时关闭=退出」，见 control::Ctx::tray_ready。
+    tray_ready: bool,
+    /// 托盘 tooltip 当前用的语言（语言切换后要重设 tooltip；创建时逻辑帧可能早于 ui）
+    tray_lang: Option<crate::lang::Lang>,
+    /// 面板窗口当前是否可见（每帧从「是否停靠 + 是否最小化」推导，见 logic）。
+    /// **不要手工长期缓存**：最小化后从任务栏恢复时，只有按事实推导才能把状态纠回来。
     panel_visible: bool,
+    /// 是否被「收进托盘」（窗口挪到屏幕外）。与最小化分开记：
+    /// 最小化是用户操作、停靠是我们自己的状态，两者都可能让 panel_visible=false，
+    /// 但只有它会阻止 `persist_geometry` 保存位置（停靠坐标不是用户摆的位置）。
+    parked: bool,
     /// 收进托盘前的位置（窗口被挪到屏幕外；唤回时放回去）
     panel_home: Option<egui::Pos2>,
     /// 面板窗口的原生句柄（每帧从 `eframe::Frame` 取一次；0 = 还没拿到）。
     /// 收进托盘时要用它摘掉任务栏按钮（见 window::set_taskbar_visible）。
+    /// 关闭钩子也挂在它上面（见 window::install_close_hook）。
     panel_hwnd: isize,
-    /// 明确退出（面板退出按钮 / 托盘菜单「退出」）：绕过关闭拦截，不再 CancelClose
+    /// 关闭钩子挂在哪一个句柄上（0 = 还没挂；幂等，句柄变化才重挂）
+    close_hook_hwnd: isize,
+    /// 明确退出（面板退出按钮 / 托盘菜单「退出」）：放行关闭，不再拦截
     exiting: bool,
     // ── 托盘右键菜单（P3a，自绘；见 menu.rs）──
     /// 菜单是否开着（右键图标打开；点条目 / ESC / 点了别处关闭）
@@ -181,8 +195,8 @@ pub struct LexideckApp {
     menu_need_focus: bool,
     /// 菜单这一辈子拿到过焦点没有（拿到后失焦才判定为「点了别处」）
     menu_got_focus: bool,
-    /// 菜单已开多少帧：没拿到焦点时每隔 15 帧重新要一次（见 draw_menu）
-    menu_frames: u32,
+    /// 下一次重试要焦点的时刻（时间基准；空闲时约 2s 一帧，按帧计数会变成几十秒一次）
+    menu_refocus_at: Option<Instant>,
     // ── 单实例（P3c）──
     /// 唤回事件的等待线程（有人又启动了一次 → 把面板拿到前台）。字段只为「持有」而存在。
     #[allow(dead_code)]
@@ -229,6 +243,9 @@ impl LexideckApp {
         let sc_path = schedule::state_path();
         let (sc, sc_ok) = schedule::load_state(&sc_path);
         let today = schedule::today();
+        // 托盘事件处理器：进程内只能装一次（图标重建不换处理器）。
+        // 作用：托盘事件一到就 request_repaint —— 点图标立刻出帧，不再等心跳。
+        tray::install(&cc.egui_ctx);
         let mut app = Self {
             cfg,
             lib,
@@ -266,15 +283,19 @@ impl LexideckApp {
             tray_check_at: None,
             tray_check_tries: 0,
             tray_recheck_at: None,
+            tray_ready: false,
+            tray_lang: None,
             panel_visible: true,
+            parked: false,
             panel_home: None,
             exiting: false,
             panel_hwnd: 0,
+            close_hook_hwnd: 0,
             menu_open: false,
             menu_pos: None,
             menu_need_focus: false,
             menu_got_focus: false,
-            menu_frames: 0,
+            menu_refocus_at: None,
             single_watch: single::watch(&cc.egui_ctx),
         };
         app.lib_mtime = library::mtime(&app.lib_path);
@@ -286,6 +307,12 @@ impl LexideckApp {
     // ── 主库 ──
 
     fn reload_library(&mut self) {
+        // 外部改动了主库：正在进行的导入会话是「基于旧库」算出来的，必须作废，
+        // 否则会把过期选择写进新库（甚至写出重复词让整个库读不懂）。
+        if self.import.is_some() {
+            self.import = None;
+            self.status = Some(crate::lang::l("导入已中止：主库被外部改动，本次选择未应用").into());
+        }
         let loaded = library::load(&self.lib_path);
         self.lib = loaded.deck;
         self.lib_rev = self.lib_rev.wrapping_add(1);
@@ -901,9 +928,12 @@ impl LexideckApp {
             }
         }
         if let Some(r) = vp.outer_rect {
-            // 收进托盘时窗口被挪到屏幕外 —— 那个位置不能存进设置（下次启动就找不回来了）
-            if self.panel_visible {
-                let (x, y) = (r.min.x.round(), r.min.y.round());
+            // 收进托盘时窗口被挪到屏幕外 —— 那个位置不能存进设置（下次启动就找不回来了）。
+            // 注意还要按坐标本身排除一次：`show_panel` 会把 panel_visible 先置 true，
+            // 而 OuterPosition 命令要到这一帧结束才真正生效——此时读到的还是 -32000，
+            // 只看 panel_visible 会把停靠位置写进设置（真机实测写脏过）。
+            let (x, y) = (r.min.x.round(), r.min.y.round());
+            if self.panel_visible && x > -10000.0 {
                 let changed = match (self.cfg.window_x, self.cfg.window_y) {
                     (Some(px), Some(py)) => (x - px).abs() > 1.0 || (y - py).abs() > 1.0,
                     _ => true,
@@ -921,12 +951,34 @@ impl LexideckApp {
         }
     }
 
-    // ── 托盘 / 关闭拦截（P3a）──
+    // ── 托盘 / 关闭拦截（P3a；2026-12 重构）──
 
-    /// 托盘可用吗：设置成驻留托盘 **并且** 图标真的建起来了。
-    /// 建不起来时不敢藏面板（没有唤回通道 = 把自己锁死），退化成「关闭 = 退出」。
-    fn use_tray(&self) -> bool {
-        self.cfg.close_action == CloseAction::Tray && self.tray.is_some()
+    /// 最小化也算「不可见」：eframe 对最小化窗口只跑 `logic` 不跑 `ui`，
+    /// 面板可见性必须按事实算，否则托盘点击会误判成「隐藏」。
+    fn minimized(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().minimized).unwrap_or(false)
+    }
+
+    /// 托盘可用吗：设置成驻留托盘 **并且** 图标此刻真的在外壳里（现问一次）。
+    /// 建不起来/失联时不敢藏面板（没有唤回通道 = 把自己锁死），关闭按「退出」处理。
+    /// 现问一次的成本是一次 `Shell_NotifyIconGetRect`，只在「关窗/隐藏」这类低频动作上发生。
+    ///
+    /// 「刚创建、首次自检还没跑」的短暂窗口（≤0.7s）按可用处理：启动后立刻点 ✕ / 托盘
+    /// 不应被当成「没有托盘」（旧行为是建出句柄就算可用，这里保留那半秒的手感，
+    /// 之后以自检结果为准；真没注册成功会在自检里被丢掉并重试）。
+    fn use_tray(&mut self) -> bool {
+        if self.cfg.close_action != CloseAction::Tray {
+            return false;
+        }
+        let Some(t) = &self.tray else {
+            return false;
+        };
+        let ok = t.verify();
+        self.tray_ready = ok;
+        if ok {
+            return true;
+        }
+        self.tray_check_at.is_some() && self.tray_check_tries == 0
     }
 
     /// 把面板收进托盘 = 挪到屏幕外（**不是** `Visible(false)`，原因见下）。
@@ -938,9 +990,18 @@ impl LexideckApp {
     /// 实测：面板隐藏时从托盘点「显示全部卡片」必崩；课堂上新词到点上屏同样会崩。
     /// 挪到屏幕外则窗口仍是「可见」态，所有帧都走正常路径，建新窗口安全。
     fn hide_panel(&mut self, ctx: &egui::Context) {
+        // 收进托盘时菜单没有继续存在的理由（它是独立视口，会一直浮在桌面最上层）
+        self.menu_open = false;
+        // 最小化时先还原：否则接下来的 OuterPosition 落不实，面板会停在
+        // 「最小化 + 屏外 + 无任务栏按钮」的死状态（唤回时也解不开）。
+        if Self::minimized(ctx) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
         if self.panel_visible {
-            // 记住露脸时的位置，唤回时放回去
-            self.panel_home = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+            // 记住露脸时的位置，唤回时放回去（最小化时 outer_rect 是 None，别拿它覆盖）
+            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                self.panel_home = Some(r.min);
+            }
         }
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Self::PARK_POS));
         // 只挪屏外不够：窗口还是「可见」态，任务栏按钮会一直留着（用户实测报过）。
@@ -949,63 +1010,123 @@ impl LexideckApp {
         window::set_taskbar_visible(self.panel_hwnd, false);
         // 顺带把工作集还给系统（实测 132MB → 9MB）：收进托盘后绝大多数页都闲着，
         // 留着白占内存；缺页时系统自己换回来，唤出无感。
+        // 注意：现在没有 1Hz 心跳重绘了，空出来的页不会被反复拉回（旧实现约 +3MB/15s）。
         trim_working_set();
+        self.parked = true;
         self.panel_visible = false;
     }
 
     /// 把面板放回屏幕里并拿到前台。三处共用：托盘图标 / 托盘菜单 / 第二次启动（单实例唤回）。
     /// 收进托盘时窗口被挪到了屏幕外，所以唤回必须显式放回原位。
     fn show_panel(&mut self, ctx: &egui::Context) {
+        // 最小化过就先还原：winit 的 Focus 对最小化窗口是 no-op（SetForegroundWindow 不还原），
+        // 只发 Visible(true) 也解不开（窗口本来就是可见态）。
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         // 先把任务栏按钮还回来（收进托盘时摘掉了）
         window::set_taskbar_visible(self.panel_hwnd, true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         // 用记住的屏（此刻还没翻回可见，实时值会是屏外那个「最近的屏」）
         let ms = self.monitor_size(ctx);
-        let fallback = Some(egui::pos2(60.0, (ms.y - self.cfg.window_h - 80.0).max(0.0)));
+        // 顺序：① 上次收进托盘前的位置；② 设置里存的位置（比如最小化前的位置）；
+        // ③ 默认左下角。最小化时 outer_rect 是 None，② 是唯一的恢复线索。
+        let saved = match (self.cfg.window_x, self.cfg.window_y) {
+            (Some(x), Some(y)) if x > -10000.0 => Some(egui::pos2(x, y)),
+            _ => None,
+        };
+        let fallback =
+            saved.or_else(|| Some(egui::pos2(60.0, (ms.y - self.cfg.window_h - 80.0).max(0.0))));
         if let Some(p) = self.panel_home.take().or(fallback) {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.parked = false;
         self.panel_visible = true;
     }
 
     /// 明确退出：置上 `exiting`（关闭拦截放行）→ 存设置 → 请 eframe 关根窗口。
-    /// 面板退出按钮、托盘菜单「退出」都走这里。
+    /// 面板退出按钮、托盘菜单「退出」、两次确认关闭都走这里。
     fn quit_now(&mut self, ctx: &egui::Context) {
         self.exiting = true;
         config::save(&config::settings_path(), &self.cfg);
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    /// 关闭拦截。放置必须在 place_once 之前：CancelClose 要和 close_requested
-    /// 在**同一帧**发出去——eframe 只在这一帧的输出里找它。
+    /// 退出二次确认过期（5 秒）。放在 logic 里：最小化/隐藏时 ui 不跑，确认也要能过期。
+    fn expire_confirm(&mut self) {
+        if !self.confirm_exit {
+            self.confirm_at = None;
+            return;
+        }
+        match self.confirm_at {
+            Some(t) if t.elapsed() >= Duration::from_secs(5) => {
+                self.confirm_exit = false;
+                self.confirm_at = None;
+                if self.status.as_deref() == Some(crate::lang::l(EXIT_CONFIRM_HINT)) {
+                    self.status = None;
+                }
+            }
+            None => self.confirm_at = Some(Instant::now()),
+            _ => {}
+        }
+    }
+
+    /// 关闭拦截（系统级关闭：Alt+F4 / 任务栏「关闭窗口」/ 系统菜单「关闭」）。
     ///
-    /// 覆盖的是系统级关闭（Alt+F4 / 任务栏「关闭窗口」）；面板自绘 ✕ 的两条路
-    /// （托盘模式首击隐藏、退出模式二次确认）分别走 handle_control 的
-    /// confirm_arm / exit 分支，不从这里过。
+    /// `window::install_close_hook` 在窗口过程里把 `WM_CLOSE` **吞掉**并置标记：
+    /// 这样即使面板最小化、eframe 只跑 `logic` 不跑 `ui`，关闭请求也不会绕过应用直接被
+    /// eframe 关掉（旧实现里最小化状态下点关闭 = 进程直接退出，卡片一起消失）。
+    /// eframe 自己的 `close_requested` 作为兜底（钩子没挂上时仍然有效）。
+    ///
+    /// 面板自绘 ✕ 的两条路（托盘模式首击隐藏、退出模式二次确认）分别走
+    /// handle_control 的 confirm_arm / exit 分支，不从这里过。
     fn intercept_close(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) {
+        let sys = window::take_close_requested();
+        let eframe_req = ctx.input(|i| i.viewport().close_requested());
+        if cfg!(debug_assertions) && (sys || eframe_req) {
+            eprintln!(
+                "[close] sys={sys} eframe={eframe_req} exiting={} confirm={} tray_mode={}",
+                self.exiting,
+                self.confirm_exit,
+                self.cfg.close_action == CloseAction::Tray
+            );
+        }
+        if !sys && !eframe_req {
             return;
         }
         if self.exiting {
             return; // 明确退出：放行（eframe 接着退进程）
         }
         if self.use_tray() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if eframe_req {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
             self.hide_panel(ctx);
-            self.status =
-                Some("已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）".into());
+            self.status = Some(
+                crate::lang::l(
+                    "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
+                )
+                .into(),
+            );
             return;
         }
-        // 直接退出（或托盘不可用时的退化路径）：沿用已有的 5 秒二次确认
+        // 直接退出（或托盘不可用时的退化路径）：沿用 5 秒二次确认
         if self.confirm_exit {
-            // 5 秒内第二次：放行（不 CancelClose，eframe 会退出）
+            // 5 秒内第二次关闭：明确退出（钩子吞过 WM_CLOSE，这里要自己发 Close）
+            self.quit_now(ctx);
             return;
         }
-        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if eframe_req {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
         self.confirm_exit = true;
         self.confirm_at = Some(Instant::now());
-        self.status = Some(crate::lang::l(EXIT_CONFIRM_HINT).into());
+        // 托盘不可用时不静默降级：明确告诉用户「再点一次就真的退出了」
+        self.status = Some(if self.cfg.close_action == CloseAction::Tray {
+            crate::lang::l("托盘不可用：再点一次关闭将直接退出程序（先把程序放到普通文件夹再试）")
+                .into()
+        } else {
+            crate::lang::l(EXIT_CONFIRM_HINT).into()
+        });
     }
 
     /// 托盘自检节奏：建好之后隔这么久查第一次，之后每次再隔这么久重查。
@@ -1013,7 +1134,7 @@ impl LexideckApp {
     const TRAY_CHECK_GAP: Duration = Duration::from_millis(700);
     /// 托盘自检最多查几次：外壳可能慢半拍，多给两次机会再判「没进托盘」。
     const TRAY_CHECK_MAX: u32 = 3;
-    /// 托盘低频复检间隔（面板露着时回问外壳一次；见 tray_tick 的复检说明）
+    /// 托盘低频复检间隔（**与面板是否可见无关**：面板藏在托盘里时最需要复检）
     const TRAY_RECHECK_GAP: Duration = Duration::from_secs(45);
 
     /// 自检判定：`ok` = 外壳这次确认图标在托盘里了吗；`tries` = 已查次数（含这次）。
@@ -1045,96 +1166,110 @@ impl LexideckApp {
         true
     }
 
-    /// 托盘懒创建 + 每帧把事件收干。
-    /// 托盘必须在主线程、事件循环起来之后创建（win32 消息循环要求），所以放在 ui() 里。
+    /// 托盘懒创建 + 每帧收干事件 + 低频自检/复检。
     ///
-    /// **创建失败会重试**（2026-10-02 改）。原先写的是「失败只写一句 status，不重试」，
-    /// 于是**一次瞬时失败就毁掉整个进程的托盘** —— 真机实测：同一个 exe，16:16 起的实例
-    /// 图标正常（注册表里有对应条目），16:26 起的实例 `Shell_NotifyIconGetRect` 直接返回
-    /// `E_FAIL`、注册表里连条目都没建，那一整轮托盘就是空的（而托盘正是唤回面板的唯一通道）。
-    /// 现在：前几次每 2 秒试一遍，之后每分钟补试一次，成功即恢复正常状态。
+    /// **必须由 `logic()` 调用**（不是 `ui()`）：最小化/不可见时 eframe 只跑 `logic`，
+    /// 把托盘轮询留在 `ui()` 里会让「最小化 → 托盘点击完全无响应、关闭直接退出」。
+    ///
+    /// **创建失败会重试**：前几次每 2 秒试一遍，之后每分钟补试一次，成功即恢复正常并把
+    /// 重试计数清零。原先「失败只写一句 status、不重试」会让一次瞬时失败毁掉整轮托盘。
     fn tray_tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // 关闭钩子：幂等挂一次（面板窗口理论上不会重建，但句柄变化时要重挂）。
+        // 只在**挂成功**时缓存句柄：SetWindowSubclass 偶发失败时下一帧会重试，
+        // 而不是静默退化成「最小化时关窗口由 eframe 直接处理」。
+        if self.panel_hwnd != 0 && self.close_hook_hwnd != self.panel_hwnd {
+            if window::install_close_hook(self.panel_hwnd, ctx) {
+                self.close_hook_hwnd = self.panel_hwnd;
+            }
+        }
+
         if self.tray.is_none() && self.tray_due() {
             self.tray_attempts += 1;
             match tray::Tray::create(ctx, panel_hwnd(frame)) {
                 Ok(t) => {
                     self.tray = Some(t);
-                    // 建成功 ≠ 图标真的进了通知区（见 tray::Tray::verify 的说明：
-                    // 实测有「NIM_ADD 报成功、外壳没登记、注册表无条目」的情况）。
-                    // 所以先别报「已就绪」，隔一会儿回问外壳一次，以自检结果为准。
+                    // 建成功 ≠ 图标真的进了通知区（crate 把 NIM_ADD 的返回值吞了，
+                    // 见 tray.rs 文件头）。先别报「已就绪」，隔一会儿回问外壳一次。
+                    self.tray_ready = false;
                     self.tray_check_tries = 0;
                     self.tray_check_at = Some(Instant::now() + Self::TRAY_CHECK_GAP);
                 }
                 Err(e) => {
                     // 失败原因照实写出来（含 crate 给的细节）—— 用户看不到图标时，
                     // 这一行就是唯一线索；面板底部状态栏一直在。
-                    self.status = Some(crate::lang::tf("托盘图标创建失败（第 {n} 次）：{e}；关闭窗口按「直接退出」处理，稍后自动重试", &[("n", &self.tray_attempts), ("e", &e)]));
+                    self.status = Some(crate::lang::tf(
+                        "托盘图标创建失败（第 {n} 次）：{e}；关闭窗口按「直接退出」处理，稍后自动重试",
+                        &[("n", &self.tray_attempts), ("e", &e)],
+                    ));
                 }
             }
         }
-        // 自检分支：只在刚建好的那几次跑（见 TRAY_CHECK_GAP/MAX）。
+        // 初检：建好之后隔 700ms 回问外壳，最多 TRAY_CHECK_MAX 次。
         if let Some(at) = self.tray_check_at {
             if Instant::now() >= at {
                 self.tray_check_tries += 1;
                 let ok = self.tray.as_ref().is_some_and(|t| t.verify());
                 if ok {
                     self.tray_check_at = None;
-                    // 到这一步才算真的「已就绪」——之前那句是建成功就报，会骗人。
-                    self.status = Some(
-                        "托盘图标已就绪：关掉面板＝收进托盘（图标在右下角 ^ 折叠区，可拖出来常驻）"
-                            .into(),
-                    );
+                    self.tray_ready = true;
+                    self.tray_attempts = 0;
+                    // 到这一步才算真的「已注册」（不代表用户看得见，见 tray.rs 文件头）
+                    self.status = Some(crate::lang::l(
+                        "托盘图标已就绪：关掉面板＝收进托盘（图标在右下角 ^ 折叠区，可拖出来常驻）",
+                    )
+                    .into());
                 } else if Self::tray_check_again(false, self.tray_check_tries) {
                     self.tray_check_at = Some(Instant::now() + Self::TRAY_CHECK_GAP);
                 } else {
-                    // 查够次数还是没有：如实报「没进托盘」，并把图标丢掉交给重试重建。
+                    // 查够次数还是没有：如实报「没进通知区」，把图标丢掉交给重试重建。
                     self.tray_check_at = None;
+                    self.tray_ready = false;
                     self.tray = None;
                     self.tray_next_try =
                         Some(Instant::now() + Self::tray_retry_gap(self.tray_attempts));
                     self.status = Some(
-                        "注意：托盘图标没能进入系统通知区（外壳静默拒绝了它）——\
-                         已按「没有托盘」处理并自动重试；已知一类原因是 exe 所在的文件夹，\
-                         把 exe 换到别的文件夹通常立刻恢复"
-                            .into(),
+                        crate::lang::l(
+                            "注意：托盘图标没能进入系统通知区（外壳静默拒绝了它）——\
+                         已按「没有托盘」处理并自动重试；已知一类原因是程序所在的文件夹，\
+                         把程序换到别的文件夹通常立刻恢复",
+                        )
+                        .into(),
                     );
                 }
             }
         }
-        // 低频复检（2026-10-17 评审修复）：Explorer 重启后外壳会把图标重挂，但 crate
-        // 的重挂可能失败，而「一次性自检」察觉不到 —— 面板还露着时每 45 秒回问外壳
-        // 一次；失联就按「丢图标」处理、走已有的重试路径重建，避免出现
-        // 「状态栏说已就绪、实际点图标唤不回」的假状态。
-        if self.panel_visible && self.tray.is_some() {
-            let due = self
-                .tray_recheck_at
-                .map(|t| Instant::now() >= t)
-                .unwrap_or(true);
+        // 低频复检：**与面板是否可见无关**（面板藏在托盘里时恰恰最需要复检：
+        // Explorer 重启后 crate 的重挂失败是静默的，见 tray-icon windows/mod.rs:378-388）。
+        if self.tray.is_some() {
+            // `is_none_or`：没排过复检时间 = 立刻查一次
+            let due = self.tray_recheck_at.is_none_or(|t| Instant::now() >= t);
             if due {
                 self.tray_recheck_at = Some(Instant::now() + Self::TRAY_RECHECK_GAP);
                 // 初检进行中的那支自己管着；这里只复检「已通过初检」的
                 if self.tray_check_at.is_none() {
-                    let ok = self.tray.as_ref().is_some_and(|t| t.re_verify());
+                    let ok = self.tray.as_ref().is_some_and(|t| t.verify());
+                    self.tray_ready = ok;
                     if !ok {
                         self.tray = None;
                         self.tray_next_try =
                             Some(Instant::now() + Self::tray_retry_gap(self.tray_attempts));
-                        self.status = Some(
-                            "托盘图标失联了（系统可能重启过桌面）——已按「没有托盘」处理并自动重建"
-                                .into(),
-                        );
+                        self.status = Some(crate::lang::l(
+                            "托盘图标失联了（系统可能重启过桌面）——已按「没有托盘」处理并自动重建",
+                        )
+                        .into());
                     }
                 }
             }
         } else {
             self.tray_recheck_at = None;
         }
+        // 事件（handler 已经在到达时把它们塞进队列并唤醒过一帧；这里只做映射）
         let actions: Vec<tray::TrayAction> = match &self.tray {
             Some(t) => {
-                t.touch(); // 告诉心跳"这一帧来了"（冻住检测用，见 tray.rs 文件头）
+                t.touch(); // 告诉看门狗"这一帧来了"（冻住检测用，见 tray.rs 文件头）
                 t.poll()
             }
-            None => return,
+            None => Vec::new(),
         };
         for a in actions {
             self.do_tray_action(ctx, a);
@@ -1145,23 +1280,37 @@ impl LexideckApp {
     fn do_tray_action(&mut self, ctx: &egui::Context, a: tray::TrayAction) {
         match a {
             tray::TrayAction::OpenMenu { x, y } => {
+                // 菜单是普通视口，只能在 ui() 里画。面板最小化时这一帧没有 ui，所以先唤回，
+                // 菜单在窗口恢复后的第一帧出现；面板本来就可见时同一帧就能画出来。
+                if !self.panel_visible || Self::minimized(ctx) {
+                    self.show_panel(ctx);
+                    self.status = Some(crate::lang::l("面板已唤回").into());
+                }
                 // 记下图标点击处（物理像素）；菜单在同一帧的 draw_menu 里画出来。
                 // 菜单开着时再右键 = 换个位置重开，不叠窗。
                 self.menu_pos = Some((x, y));
                 self.menu_open = true;
                 self.menu_need_focus = true;
-                self.menu_frames = 0;
+                self.menu_refocus_at = None;
             }
             tray::TrayAction::TogglePanel => {
-                if self.panel_visible {
-                    self.hide_panel(ctx);
-                    self.status = Some(
-                        "面板已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）"
-                            .into(),
-                    );
-                } else {
+                // 双击去抖已在 tray::actions_from_events 里按 DoubleClick 处理（只执行一次），
+                // 这里不再按时间窗吞掉「收起后马上唤回」这类正常操作。
+                if !self.panel_visible || Self::minimized(ctx) {
                     self.show_panel(ctx);
-                    self.status = Some("面板已唤回".into());
+                    self.status = Some(crate::lang::l("面板已唤回").into());
+                } else if self.use_tray() {
+                    self.hide_panel(ctx);
+                    self.status = Some(crate::lang::l(
+                        "面板已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
+                    )
+                    .into());
+                } else {
+                    // 托盘不可用：不把面板藏走（藏了就没有唤回通道 = 锁死），给明确提示。
+                    self.status = Some(crate::lang::l(
+                        "托盘不可用，面板保持显示：可把程序换到普通文件夹后重试，或用设置页的「打开任务栏设置」",
+                    )
+                    .into());
                 }
             }
             // 复用面板里的动作，保持两边行为一致
@@ -1183,14 +1332,36 @@ impl LexideckApp {
         }
     }
 
+    /// 菜单位置（egui 点）：右下角贴住点击处，再钳进「点击处所在显示器的工作区」。
+    /// 工作区拿不到时退回「面板所在屏尺寸」的旧钳制（不会崩，只是可能不够准）。
+    fn menu_pos_in_points(&self, ctx: &egui::Context, x: f32, y: f32) -> egui::Pos2 {
+        let ppp = ctx.pixels_per_point();
+        let want = egui::pos2(x / ppp - menu::W, y / ppp - menu::H);
+        if let Some(wa) = window::work_area_for_point(x, y) {
+            // 工作区是物理像素；和 x/y 用同一个 ppp 换算，保证两者在同一坐标系里钳制
+            let min = wa.min / ppp;
+            let max = wa.max / ppp;
+            return egui::pos2(
+                want.x.clamp(min.x, (max.x - menu::W).max(min.x)),
+                want.y.clamp(min.y, (max.y - menu::H).max(min.y)),
+            );
+        }
+        let ms = self.monitor_size(ctx);
+        egui::pos2(
+            want.x.clamp(0.0, (ms.x - menu::W).max(0.0)),
+            want.y.clamp(0.0, (ms.y - menu::H).max(0.0)),
+        )
+    }
+
     /// 画托盘右键菜单（自绘，即时视口；机制见 menu.rs）。
     ///
     /// 为什么不用系统原生菜单：原生菜单走模态 TrackPopupMenu，会把 winit 主循环
     /// 冻住、并可能卡成「点不动的幽灵」（tray.rs 文件头有完整实测记录）。
     /// 自绘菜单只是普通的一帧里画出的小窗口：不冻主循环、样式和面板同源。
     /// 关闭条件：点了条目 / ESC / 失焦（点到别处——菜单都拿过一次焦点后才启用，
-    /// 免得新窗口还没拿到焦点就被误判关掉；一直没拿到就每 15 帧重试要一次焦点，
+    /// 免得新窗口还没拿到焦点就被误判关掉；一直没拿到就每 400ms 重试要一次焦点，
     /// 免得系统前台锁拒绝过一次之后菜单永远关不掉）。
+    /// 注：重试用**时间基准**——空闲时整机约 2 秒一帧，按帧计数会退化成半分钟一次。
     fn draw_menu(&mut self, ctx: &egui::Context, th: &Theme) {
         if !self.menu_open {
             return;
@@ -1198,17 +1369,15 @@ impl LexideckApp {
         let panel_visible = self.panel_visible;
         let need_focus = self.menu_need_focus;
         self.menu_need_focus = false;
-        self.menu_frames = self.menu_frames.saturating_add(1);
-        let refocus = !self.menu_got_focus && self.menu_frames % 15 == 0;
-        let ppp = ctx.pixels_per_point();
+        let now = Instant::now();
+        let refocus = !self.menu_got_focus && self.menu_refocus_at.is_some_and(|t| now >= t);
+        if !self.menu_got_focus && (refocus || self.menu_refocus_at.is_none()) {
+            self.menu_refocus_at = Some(now + Duration::from_millis(400));
+        }
         let (x, y) = self.menu_pos.unwrap_or((0.0, 0.0));
-        // 光标位置是物理像素、egui 用点；菜单右下角贴住点击处（托盘菜单惯例：向上向左展开）
-        // 再钳进屏幕：图标贴边 / 高缩放时菜单可能被算到屏幕外（纯计算，屏幕内的情况不受影响）
-        let ms = self.monitor_size(ctx);
-        let pos = egui::pos2(
-            (x / ppp - menu::W).clamp(0.0, (ms.x - menu::W).max(0.0)),
-            (y / ppp - menu::H).clamp(0.0, (ms.y - menu::H).max(0.0)),
-        );
+        // 光标位置是物理像素、egui 用点；菜单右下角贴住点击处（托盘菜单惯例：向上向左展开）。
+        // 位置钳制到「点击处所在显示器的工作区」，多屏 / 任务栏在侧边 / 高 DPI 下不跑出屏。
+        let pos = self.menu_pos_in_points(ctx, x, y);
         let vid = ViewportId::from_hash_of(("lexideck-menu", 0u8));
         let mut act: Option<tray::TrayAction> = None;
         let mut close = false;
@@ -1234,6 +1403,7 @@ impl LexideckApp {
         if act.is_some() || close {
             self.menu_open = false;
             self.menu_got_focus = false;
+            self.menu_refocus_at = None;
         }
         if let Some(a) = act {
             self.do_tray_action(ctx, a);
@@ -1265,10 +1435,30 @@ impl LexideckApp {
             self.status = Some("已重新读取主库".into());
         }
         if res.pick_import {
+            // 开新导入时清掉上一次的错误弹窗（否则错误分支会压住冲突弹窗）
+            self.import_error = None;
             self.pick_import();
+        }
+        if res.retry_tray {
+            // 设置页「重试托盘图标」：丢掉当前句柄、清掉退避，立刻重建一次
+            self.tray = None;
+            self.tray_ready = false;
+            self.tray_next_try = None;
+            self.tray_check_at = None;
+            self.tray_recheck_at = None;
+            self.tray_attempts = 0;
+            self.status = Some(crate::lang::l("正在重试托盘图标…").into());
+        }
+        if res.show_keyboard && !window::show_touch_keyboard() {
+            self.status = Some(
+                crate::lang::l("没能拉起屏幕键盘（tabtip/osk 都不可用），请用实体键盘输入").into(),
+            );
         }
         if let Some(choice) = res.resolve {
             self.resolve_conflict(choice);
+        }
+        if res.cancel_import {
+            self.cancel_import();
         }
         if res.dismiss_dialog {
             self.import_error = None;
@@ -1372,10 +1562,14 @@ impl LexideckApp {
                 // 托盘模式：面板的 ✕ 首击 = 收进托盘（不进入退出确认）
                 self.hide_panel(ctx);
                 self.status = Some(
-                    "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）".into(),
+                    crate::lang::l(
+                        "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
+                    )
+                    .into(),
                 );
             } else {
                 self.confirm_exit = true;
+                self.confirm_at = Some(Instant::now());
             }
         }
         if res.minimize {
@@ -1396,9 +1590,12 @@ impl LexideckApp {
             config::save(&config::settings_path(), &self.cfg);
             self.status = Some(match a {
                 CloseAction::Tray => {
-                    "关闭窗口时：驻留托盘（点 ✕ 收进托盘；图标在右下角 ^ 折叠区）".into()
+                    crate::lang::l("关闭窗口时：驻留托盘（点 ✕ 收进托盘；图标在右下角 ^ 折叠区）")
+                        .into()
                 }
-                CloseAction::Exit => "关闭窗口时：直接退出（5 秒内点两次 ✕ 才会退）".into(),
+                CloseAction::Exit => {
+                    crate::lang::l("关闭窗口时：直接退出（5 秒内点两次 ✕ 才会退）").into()
+                }
             });
         }
         // 设置页「开机自启动」：写注册表（开关显示以注册表为准，所以写完成败都照实反馈）
@@ -1497,35 +1694,60 @@ impl LexideckApp {
         let Some(sess) = self.import.as_mut() else {
             return;
         };
-        sess.resolve(match choice {
-            ConflictChoice::Skip => import::Choice::Skip,
-            ConflictChoice::Replace => import::Choice::Replace,
-            ConflictChoice::SkipAll => import::Choice::SkipAll,
-            ConflictChoice::ReplaceAll => import::Choice::ReplaceAll,
-        });
+        sess.resolve(choice.to_import());
         if self.import.as_ref().is_some_and(|s| !s.has_conflict()) {
             self.finish_import();
         }
     }
 
+    /// 放弃本次导入（冲突弹窗的「取消导入」按钮 / ESC）：会话整个丢掉，主库完全不动。
+    /// 导入在 `apply()` 之前从不碰主库（见 import.rs 文件头），所以取消是绝对安全的。
+    fn cancel_import(&mut self) {
+        if let Some(sess) = self.import.take() {
+            self.status = Some(crate::lang::tf(
+                "已取消导入「{f}」，主库未改动",
+                &[("f", &sess.file)],
+            ));
+        }
+    }
+
     fn finish_import(&mut self) {
-        let Some(sess) = self.import.take() else {
+        // 先做「能不能写」的检查，**不要先 take**：中止时把用户已做的选择留在会话里，
+        // 修好文件后还能继续（旧实现先 take 再判，中止即丢失全部选择）。
+        let Some(sess) = self.import.as_ref() else {
             return;
         };
         let file = sess.file.clone();
         // 主库读不懂时绝不写盘：否则等于拿空库把坏文件覆盖掉，原始内容全丢
         if self.lib_corrupt {
-            self.status =
-                Some("导入已中止：主库文件现在读不懂，先修好或删掉 lexideck.json 再来".into());
+            self.status = Some(crate::lang::l(
+                "导入已中止：主库文件现在读不懂，先修好或删掉 lexideck.json 再来（本次选择已保留）",
+            )
+            .into());
+            return;
+        }
+        // 主库文件当前不在（被删/被隔离/原子保存间隙）：同样绝不写盘
+        if self.lib_missing {
+            self.status = Some(
+                crate::lang::l(
+                    "导入已中止：主库文件当前不在，已拒绝写入（本次选择已保留，文件回来后重试）",
+                )
+                .into(),
+            );
             return;
         }
         // 冲突弹窗停留期间主库被外部改过 → 放弃本次，免得基于旧内容算重复词
         if library::mtime(&self.lib_path) != self.lib_mtime {
+            self.import = None;
             self.reload_library();
-            self.status = Some("导入已中止：这期间主库被外部改过，请再导入一次".into());
+            self.status =
+                Some(crate::lang::l("导入已中止：这期间主库被外部改过，请再导入一次").into());
             return;
         }
-        let (next, summary) = sess.apply(&self.lib);
+        let (next, summary) = match self.import.take() {
+            Some(sess) => sess.apply(&self.lib),
+            None => return,
+        };
         match library::save(&self.lib_path, &next) {
             Ok(()) => {
                 self.lib = next;
@@ -1551,7 +1773,9 @@ impl LexideckApp {
     fn conflict_view(&self) -> Option<(usize, usize, String, String, String)> {
         let sess = self.import.as_ref()?;
         let (old, new, idx, total) = sess.current()?;
-        Some((idx, total, new.word.clone(), old.summary(), new.summary()))
+        // 用 preview() 而不是 summary()：后者只给计数，两条例义条数相同时两行会一模一样，
+        // 用户没法判断该不该替换（评审记录的可用性问题）
+        Some((idx, total, new.word.clone(), old.preview(), new.preview()))
     }
 }
 
@@ -1561,6 +1785,59 @@ impl eframe::App for LexideckApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    /// 平台/状态逻辑：每帧、以及**窗口最小化/不可见时**都会调用（eframe 0.36 的
+    /// `App::logic` 语义：隐藏时只跑 logic、不跑 ui）。
+    ///
+    /// 所有「不依赖绘制」的每帧工作都必须在这里：托盘事件轮询、关闭拦截、单实例唤回、
+    /// 退出二次确认过期。旧实现把它们全放在 `ui()` 里，于是最小化之后：
+    /// 托盘点击无响应、任务栏关窗口直接退出进程（实测必现）。
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        self.panel_hwnd = panel_hwnd(frame);
+        // 语言先同步（ui 里也会设一次，但 logic 可能先于 ui 跑：托盘 tooltip 是创建时
+        // 定稿的，必须保证创建那一刻语言已经正确）。
+        crate::lang::set(crate::lang::Lang::parse(&self.cfg.lang));
+        // 「可见」= 没被收进托盘，并且当前没最小化。**每帧按事实推导**，不要手工长期缓存：
+        // 最小化后用户从任务栏恢复窗口时，没有任何回调可以告诉我们——只有这一句能纠回来
+        // （旧写法只在 show_panel 里置回 true，于是恢复后面板一直算「不可见」：位置不再存盘、
+        // 卡片按旧屏尺寸排版、下一次托盘点击还会把窗口瞬移到旧位置）。
+        self.panel_visible = !self.parked && !Self::minimized(ctx);
+
+        self.tray_tick(ctx, frame);
+        // 语言切换后同步托盘 tooltip（tooltip 只在创建时设置一次）
+        let lang_now = crate::lang::Lang::parse(&self.cfg.lang);
+        if let Some(t) = &self.tray {
+            if self.tray_lang != Some(lang_now) {
+                t.set_tooltip(crate::lang::l("Lexideck — 词卡看板控制面板"));
+                self.tray_lang = Some(lang_now);
+            }
+        }
+
+        // P3c 单实例：别人又启动了一次（第二次双击 exe）→ 敲门线程已置标记，
+        // 这里把面板（哪怕最小化/藏在托盘里）唤回前台。
+        if single::take_wake() {
+            // 面板本来就在屏幕上时**不要**走 show_panel：那会把老师拖到的位置
+            // 挪回默认左下角（show_panel 会无条件重设 OuterPosition）。
+            if !self.panel_visible || Self::minimized(ctx) {
+                self.show_panel(ctx);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            self.status = Some(crate::lang::l("Lexideck 已经在跑：把面板唤到了前台").into());
+        }
+
+        self.intercept_close(ctx);
+        self.expire_confirm();
+
+        // 隐藏/最小化时 eframe 只跑 logic：这里补一个节拍，让托盘自检/重试、
+        // 退出确认过期这类后台任务继续推进（2s 一次，开销可忽略）。
+        //（「按天换批」仍在 ui() 里做：面板可见/停靠时 ui 正常跑，最小化时窗口本来就
+        // 不画，等恢复窗口后的第一帧再换批即可。）
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -1568,30 +1845,17 @@ impl eframe::App for LexideckApp {
         if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
         }
+        let _ = frame;
         fps_tick(&ctx, "root");
-        // 面板句柄每帧记一次：收进托盘时要靠它摘任务栏按钮（见 hide_panel）
-        self.panel_hwnd = panel_hwnd(frame);
         // 界面语言跟着设置走（每帧同步一次；设置页切换后下一帧生效）
         crate::lang::set(crate::lang::Lang::parse(&self.cfg.lang));
 
-        // P3a：托盘懒创建 + 收事件；关闭拦截必须在 place_once 之前
-        // （CancelClose 必须和 close_requested 同帧发出，eframe 只认那一帧）
-        self.tray_tick(&ctx, frame);
-        // P3c 单实例：别人又启动了一次（第二次双击 exe）→ 敲门线程已置标记，这里把面板唤到前台
-        if single::take_wake() {
-            // 面板本来就在屏幕上时**不要**走 show_panel：那会把老师拖到的位置
-            // 挪回默认左下角（show_panel 会无条件重设 OuterPosition）——
-            // 与托盘点击同一语义：已经可见就只拿前台。
-            if !self.panel_visible {
-                self.show_panel(&ctx);
-            } else {
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-            self.status = Some("Lexideck 已经在跑：把面板唤到了前台".into());
-        }
-        self.intercept_close(&ctx);
-
         self.place_once(&ctx);
+        // ESC = 取消导入（弹窗遮罩挡住了面板自己的 ✕，键盘是第二条出口）。
+        // 必须趁早：后面会大量借用 self（词表行缓存等），改 self.import 得在这里。
+        if self.import.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_import();
+        }
         self.poll_library();
         // 跨日换批：日期一变，Auto 模式把卡片清空，下一帧按新的一天重建（带入场动画）
         let now_day = schedule::today();
@@ -1605,23 +1869,6 @@ impl eframe::App for LexideckApp {
                 "日期变了：今日生效 {n} 个",
                 &[("n", &words)],
             ));
-        }
-        // 退出确认只在 5 秒内有效
-        if self.confirm_exit {
-            match self.confirm_at {
-                Some(t) if t.elapsed() >= Duration::from_secs(5) => {
-                    self.confirm_exit = false;
-                    self.confirm_at = None;
-                    // 确认过期就别在底栏留「再点一次…」的过期提示
-                    if self.status.as_deref() == Some(crate::lang::l(EXIT_CONFIRM_HINT)) {
-                        self.status = None;
-                    }
-                }
-                None => self.confirm_at = Some(Instant::now()),
-                _ => {}
-            }
-        } else {
-            self.confirm_at = None;
         }
         self.persist_geometry(&ctx);
 
@@ -1645,6 +1892,7 @@ impl eframe::App for LexideckApp {
                 &[("n", &n), ("fit", &fit)],
             ));
         }
+        // 冲突弹窗的第二条出口：ESC = 取消导入（已在上面处理过，这里不再重复）
         self.draw_floats(&ctx, &th);
         self.draw_menu(&ctx, &th);
 
@@ -1718,8 +1966,11 @@ impl eframe::App for LexideckApp {
             warns: &self.warns,
             import: &import_ctx,
             confirm_exit: self.confirm_exit,
+            // 首次自检还没跑完（托盘刚建、外壳可能慢半拍）时按「就绪」显示设置页：
+            // 这半秒里报「托盘不可用」会吓人，真正的失败会在自检里落定。
+            tray_ready: self.tray_ready || self.tray_check_at.is_some(),
         };
-        let res = control::draw(ui, &mut self.cfg, &mut self.panel, &cx, &rows);
+        let res = control::draw(ui, &mut self.cfg, &mut self.panel, &cx, rows);
         self.handle_control(&ctx, res);
 
         // 面板自己不必全速重绘：卡片动画是由各自的浮窗视口用 request_repaint_of
@@ -1727,11 +1978,10 @@ impl eframe::App for LexideckApp {
         // 会把每帧绘制很重的面板一起拉进全速渲染，反而把卡片入场动画的帧率拖下来
         // —— 表现就是「动画卡卡的」。
         //
-        // 空闲节奏由托盘心跳线程（1s）统一保证：它每拍一次就唤醒一帧。
-        // 2026-10-11 起心跳 250ms→1000ms：它每次唤醒都是全量重绘（面板+每张卡），
-        // 250ms 时空闲 CPU 实测 ~10%（面板本身的 OR 叠加），1s 拍降到 ~2.5%。
-        // 这里只留一个慢速兜底：万一托盘创建失败没有心跳线程，也保证 2s 内出帧
-        // （跨日切换、外部文件变化这类"非交互"的刷新不至于没人管）。
+        // 空闲节奏：2026-12 起不再有 1Hz 托盘心跳线程（托盘事件改成事件唤醒，
+        // 点图标立刻出帧）。这里留一个 2s 慢速节拍，保证「跨日换批 / 外部文件变化 /
+        // 托盘自检重试」这类非交互刷新不会没人管；空闲约 0.5fps，实测停靠 8–10 秒
+        // CPU 增量 0.02–0.11s（约 0.2–1.4% 单核，随帧对齐波动），旧实现 1Hz 心跳约 2.3%。
         ctx.request_repaint_after(Duration::from_millis(2000));
     }
 }
@@ -1784,7 +2034,7 @@ fn fps_tick(ctx: &egui::Context, tag: &str) {
         let now = std::time::Instant::now();
         let dt = p.last.map(|l| now.duration_since(l).as_secs_f32() * 1000.0);
         p.last = Some(now);
-        let Some(dt) = dt else { return None };
+        let dt = dt?;
         p.buf.push_str(&format!("{tag} {dt:.1}\n"));
         // 攒够一把或「这一帧明显空了」就落盘，保证动画结束后的尾帧也能及时看到
         if p.buf.len() < 512 && dt < 100.0 {
@@ -1900,6 +2150,15 @@ fn apply_panel_visuals(ctx: &egui::Context, kind: ThemeKind) {
     v.widgets.active.bg_fill = s.acc;
     v.extreme_bg_color = s.bg; // 滚动条轨道：跟面板同色，等于不画
     ctx.set_visuals(v);
+    // 触摸：把 egui 的「算点击」门槛放宽。
+    // 默认判据是 max_click_duration=0.8s / max_click_dist=6px（egui-0.36 input_state），
+    // 超过就不算点击（Released{click:None}）——教室一体机上「按重一点、手指滚一下」
+    // 会被当成拖拽而不是点击，表现为「点了没反应」。这里放宽到 2.5s / 12px：
+    // 本应用没有任何依赖「长按/拖拽 6px 内才算拖」的交互，放宽不会误触发。
+    ctx.options_mut(|o| {
+        o.input_options.max_click_duration = 2.5;
+        o.input_options.max_click_dist = 12.0;
+    });
     // 滚动条：细、平时不显示、鼠标进到面板才淡淡露出、直接指向时才明显
     // （egui 0.36 里没有 Context::style_mut，要用 all_styles_mut 改两套主题的 Style）
     ctx.all_styles_mut(|st| {

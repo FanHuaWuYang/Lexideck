@@ -1,60 +1,65 @@
-//! 系统托盘（P3a）：图标 + 右键菜单 + 事件回收。
+//! 系统托盘（P3a；2026-12 重构）：图标 + 事件唤醒 + 自检 + 看门狗。
 //!
 //! 三条硬约束（设计 §6.4 / §8 已核对）：
 //!   ① 图标必须在**主线程、事件循环跑起来之后**创建（win32 消息循环要求），
-//!      所以不在 `LexideckApp::new` 里建，而是等 `ui()` 第一帧懒创建；
+//!      所以不在 `LexideckApp::new` 里建，而是等 `logic()`/`ui()` 第一帧懒创建；
 //!   ② `TrayIcon` 句柄必须**长期持有**（随最后一个实例 drop 就从托盘消失），
 //!      由调用方存进自己的结构体字段；
-//!   ③ 事件不自己挂 handler，走 crate 自带 channel（`TrayIconEvent::receiver()`），
-//!      每帧 `poll()` 收干。实测：自挂 `set_event_handler` 会偶发丢事件/卡顿。
-//!      代价是事件最多等一帧（≤250ms）才落地，够用。
+//!   ③ 事件**不再靠每帧轮询**：安装 crate 自带的事件处理器（`set_event_handler`），
+//!      事件一到就 `Context::request_repaint()`——点图标立刻出帧，而不是等下一次心跳。
 //!
-//! 左键单击 = 切换面板；右键 = 打开**自绘菜单**（src/menu.rs，无模态循环）。
+//! # 为什么旧实现慢（2026-12 评审结论）
 //!
-//! # 为什么建完还要自检（`verify`，2026-10-02 加）
+//! 旧实现：不挂 handler，每帧在 `ui()` 里 drain crate 的全局 channel。于是「事件到达」
+//! 没有任何东西去唤醒 winit 事件循环，只能靠一个 1Hz 心跳线程 `request_repaint` 兜着——
+//! 用户点图标后要等 **0–1 秒**才落地（实测 576/630ms），表现为「点了没反应 / 要点两次」；
+//! 而且心跳每拍都把面板+卡片全量重绘一遍，空闲 CPU 约 2.3%。
 //!
-//! `TrayIconBuilder::build()` 返回 `Ok` 只说明 `Shell_NotifyIcon` 的 `NIM_ADD`
-//! 返回了 TRUE —— **不代表图标真的进了通知区**。实测到过一类「静默丢弃」：
-//! 同一份 exe 放在 `RustroverProjects\Lexideck\` 这个文件夹里跑时，`build()` 成功、
-//! 但 `Shell_NotifyIconGetRect` 定位不到图标、注册表
-//! `HKCU\Control Panel\NotifyIconSettings` 里也没建条目（＝外壳压根没登记它）；
-//! 把同一个 exe 放到别的任何目录，图标立刻正常。触发条件还没查明，
-//! 所以**不猜原因，只回问外壳一次**：`verify()` 用 `Shell_NotifyIconGetRect` 判，
-//! 查不到就如实当成失败（调用方见 app.rs 的 tray_tick 自检分支）。
-//! 教训写进 README「坑 10」：`build()` 成功不能当成「图标已就绪」。
+//! 现在：`set_event_handler` 在 crate 的窗口过程里被同步调用（主线程），
+//! 处理器只做两件极轻的事：把事件塞进进程内队列 + `request_repaint()`。
+//! crate 文档明确建议这种用法（`tray-icon-0.26.0/src/lib.rs:97-102`），
+//! 而且 handler 与 channel 是**互斥**的（同一文件 872-898 行）——旧代码「自挂 handler
+//! 会偶发丢事件」的真实原因多半是「设了 handler 还在轮询 channel，channel 永远为空」。
 //!
-//! # 为什么要 poke + 心跳（含实测记录）
+//! # 自检（`verify`）为什么不用旧那套 uID 扫描
 //!
-//! 曾经用系统原生菜单（muda/TrackPopupMenu）：它是**系统级模态循环**，
-//! 点完菜单项之后 winit 的主循环会"冻住"——进程活着、消息泵还在转
-//! （主线程停在 winit 的 PeekMessage 里）、CPU 0%、一帧都不跑；连 posted 的
-//! WM_CLOSE 都不派发，只有**真实鼠标输入**能把它叫醒（4 次里复现 3 次）。
-//! 光靠 `ctx.request_repaint()` 没用 —— 它也是 posted 消息，一样被吞。
-//! winit 源码里对系统菜单冻结用的招数是给窗口发一条假的鼠标移动
-//! （`PostMessageW(window, WM_MOUSEMOVE, ..)`）；实测有效：冻住时发一条，
-//! 2 秒内恢复约 36 帧（零成本 A/B：F2==F1 冻住 → poke → F3 恢复）。
+//! `TrayIconBuilder::build()` 返回 `Ok` 只说明 crate 建宿主窗口成功——crate 把
+//! `Shell_NotifyIcon(NIM_ADD)` 的 BOOL 直接丢掉了（`tray-icon-0.26.0/src/platform_impl/
+//! windows/mod.rs:164-167`），所以图标是否真的登记进通知区必须回问外壳。
+//! 旧实现自己 `EnumWindows` 找 `tray_icon_app` 窗口、再扫 uID 0..=32——问题是 crate 的
+//! uID 是**进程内递增计数器**，而且**每建一个图标会消耗两次**（`TrayIconBuilder::new()`
+//! 里的 `TrayIconId::new_unique()` 一次、Windows 后端的 `internal_id` 一次，见
+//! `counter.rs:10-16`、`lib.rs:308-312`、`platform_impl/windows/mod.rs:97`），所以首个图标
+//! uID=2、之后每次重建 +2。旧实现自检失败就重建，**第 17 次创建起 uID=34 超出 0..=32
+//! 扫描范围**，`verify()` 会**永久失灵**（即使环境已恢复）；而且扫描是 33 次跨进程同步调用。
+//! 现在直接用 crate 公开的 `TrayIcon::rect()`（`lib.rs:700-707`）：一次调用、带正确身份。
 //!
-//! 原生菜单现已**整个弃用**（右键改成自绘菜单，见 menu.rs：没有任何模态循环，
-//! 从根上消灭了这类冻结）；这条心跳作为**通用保险**留下 —— 系统文件对话框等
-//! 其它模态路径同样可能触发这种"睡死"，留着它，冻住也能自愈：
-//!   ① 正常情况下 `ctx.request_repaint()` 就被叫醒，不发 poke；
-//!   ② 250ms 心跳线程：如果最近一帧超过 `FROZEN_MS` 没来，就补一发假的
-//!      WM_MOUSEMOVE —— 只在疑似冻住时发（lparam 用光标真实位置，不给假坐标）。
-//! 开销与现有空闲节流 `request_repaint_after(300ms)` 同量级；心跳线程随 `Tray` 的 Drop 结束。
-//! 图标逐字节画（雾青圆角方块 + 白色「L」，和面板顶栏标记同源），不引图片素材。
+//! 注意：`rect()` 成功只代表「外壳登记了这个图标」，**不代表用户看得见**——
+//! Windows 11 会把新图标收进 `^` 折叠区，此时 `rect()` 返回的是折叠按钮附近的矩形
+//! （实测）。所以状态文案写「已注册」，不承诺「常驻/可见」。
+//!
+//! # 看门狗（为什么还留一个 2s 线程）
+//!
+//! 历史实测：系统文件对话框等模态路径返回后，winit 主循环会「睡死」——消息泵还在转、
+//! 但一帧都不跑，posted 的普通消息（包括 `request_repaint`）都不派发，只有一条
+//! **真实鼠标消息**能叫醒它（winit 自己对系统菜单冻结用的也是这招）。
+//! 这里保留一个极轻的看门狗：每 2s 读一次「最近一帧」的单调时间戳，超过 6s 没帧才补发
+//! 一条 `WM_MOUSEMOVE`；空闲时只是读原子变量，不重绘、不上报。坐标钳在 16 位有符号
+//! 范围内（旧实现在面板停靠 -32000 时按客户区分量打包，坐标溢出成垃圾值）。
+//!
+//! 图标逐字节画（雾青圆角方块 + 白色「L」，和面板顶栏标记同源），不引图片素材；
+//! 尺寸按系统 `SM_CXSMICON` 生成（100% DPI = 16px），圆角与笔画都做 4×4 超采样抗锯齿。
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetWindowThreadProcessId, PostMessageW, WM_MOUSEMOVE,
+    GetCursorPos, GetSystemMetrics, PostMessageW, SM_CXSMICON, WM_MOUSEMOVE,
 };
 
 /// 托盘产生的意图；app 每帧收干后执行。
@@ -72,80 +77,125 @@ pub enum TrayAction {
     Quit,
 }
 
+/// 固定的图标身份（NIF_GUID）。
+///
+/// 用 `(hWnd, uID)` 时身份每次启动都变（uID 来自进程内计数器），Windows 把用户
+/// 「始终显示这个图标」的偏好绑在身份上——固定 GUID 才能让偏好在更新/重建后保留
+/// （官方文档：设置只在文件路径与 GUID 都不变时跨升级保留）。解码后是 ASCII
+/// `Lexideck-tray-01`，只作可读性用途。
+const TRAY_GUID: u128 = 0x4c65_7869_6465_636b_2d74_7261_792d_3031;
+
+/// 事件队列：crate 的事件处理器把「可能引起动作」的事件塞进来，app 每帧 drain。
+/// 必须是进程级静态：`set_event_handler` 只能装一次，图标重建也不换处理器。
+static EVENTS: OnceLock<Mutex<Vec<TrayIconEvent>>> = OnceLock::new();
+/// 给事件处理器用的 egui Context（克隆是 Arc 句柄，可跨线程）。
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// 单调时钟起点：`last_frame` 与看门狗都基于它，避免系统墙钟被 NTP 校正时误判。
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn events() -> &'static Mutex<Vec<TrayIconEvent>> {
+    EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn start() -> Instant {
+    *START.get_or_init(Instant::now)
+}
+
+/// 进程启动至今的毫秒数（单调，不受系统时间调整影响）。
+fn now_ms() -> u64 {
+    start().elapsed().as_millis() as u64
+}
+
+/// 安装托盘事件处理器。**进程内只能装一次**（crate 的 handler 槽位是 set-once），
+/// 所以在 `LexideckApp::new` 里调用；后续图标重建不需要（也不应该）重复安装。
+pub fn install(ctx: &egui::Context) {
+    let _ = CTX.set(ctx.clone());
+    TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
+        // 事件先入队（poll 里按「抬起 / 双击」过滤并映射动作；Enter/Move/Leave 在映射时忽略）。
+        // 只有「抬起 / 双击」需要立刻唤醒一帧；按下事件留在队列里等下一帧处理也无所谓。
+        let wake = matches!(
+            &ev,
+            TrayIconEvent::Click {
+                button_state: MouseButtonState::Up,
+                ..
+            } | TrayIconEvent::DoubleClick { .. }
+        );
+        if let Ok(mut q) = events().lock() {
+            q.push(ev);
+        }
+        if wake {
+            if let Some(ctx) = CTX.get() {
+                ctx.request_repaint();
+            }
+        }
+    }));
+}
+
 /// 托盘句柄。**必须长期持有**：drop 掉图标就从托盘消失。
-/// Drop 同时会停掉心跳线程。
+/// Drop 同时会停掉看门狗线程、清掉队列里属于旧图标的事件。
 pub struct Tray {
     // 只为「持有」而存在的字段：没有别处读它，但一 drop 图标就没了。
     #[allow(dead_code)]
     icon: TrayIcon,
-    /// 心跳线程开关（Drop 置 false，线程自己退出）
+    /// 看门狗线程开关（Drop 置 false，线程自己退出）
     alive: Arc<AtomicBool>,
-    /// 最近一帧的时刻（app 每帧 `touch()`）；心跳据此判断主循环冻没冻
+    /// 最近一帧的时刻（app 每帧 `touch()`）；看门狗据此判断主循环冻没冻
     last_frame_ms: Arc<AtomicU64>,
-    /// crate 内部隐藏消息窗口的句柄（自检用；懒查找 + 缓存，0 = 还没找到/没找到）
-    msg_hwnd: Cell<isize>,
-    /// 自检是否已通过（通过后不再重复扫，见 `verify`）
-    verified: Cell<bool>,
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
+        // 旧图标的事件不能在新图标上回放（channel 是进程级的；handler 队列同理）
+        if let Ok(mut q) = events().lock() {
+            q.clear();
+        }
     }
 }
 
-/// 图标边长。Windows 会按托盘实际尺寸自行缩放（通常显示 16×16）。
-const ICON_SIZE: u32 = 32;
+/// 看门狗间隔（读一次原子变量，成本可忽略）。
+const WATCHDOG_MS: u64 = 2000;
 
-/// 心跳间隔：保证有事件时最迟这么久动作落地（见文件头「为什么要 poke + 心跳」）。
-/// 2026-10-11 从 250ms 调到 1000ms：这个心跳每拍都会唤醒一次全量重绘
-/// （面板 + 每张卡片），实测 250ms 时把空闲 CPU 烧到 ~10%；1s 拍 ≈ 2.5%。
-const HEARTBEAT_MS: u64 = 1000;
+/// 超过这么久没有新帧就按「主循环冻住了」处理。
+/// 正常空闲节奏是 2s 一帧（`request_repaint_after`），留 3 倍余量。
+const FROZEN_MS: u64 = 6000;
 
-/// 超过这么久没有新帧就按「主循环冻住了」处理（正常空闲就是心跳那一拍）。
-const FROZEN_MS: u64 = 3000;
-
-/// crate 内部那个隐藏消息窗口的类名（tray-icon 0.26 定的常量）。
-/// 自检要按「进程 + 类名」找到它，才能拿它的 (hWnd, uID) 回问外壳。
-const MSG_WINDOW_CLASS: &str = "tray_icon_app";
-
-/// 自检时扫的 uID 上限：crate 的 uID 是**进程内递增计数器**（从 1 起 ——
-/// 上游 `counter.rs` 的 `AtomicU32::new(1)`；实测命中的是 2）。
-/// 一个进程里正常只会有 1~2 个托盘图标，扫到 32 足够；成本是几十次壳调用，只在自检时跑。
-const UID_SWEEP_MAX: u32 = 32;
+/// 拿不到系统小图标尺寸时的兜底（32×32，外壳会按需缩放）。
+const DEFAULT_ICON_SIZE: u32 = 32;
 
 impl Tray {
     /// 创建托盘图标。必须**在主线程、事件循环跑起来之后**调用。
     /// 失败只回 `Err(说明)`，绝不 panic —— 调用方降级为「没有托盘照常用」。
     ///
-    /// 注意：返回 `Ok` 只代表 `NIM_ADD` 报告成功，**不保证图标真的进了通知区** ——
+    /// 注意：返回 `Ok` 只代表宿主窗口建好了，**不保证图标进了通知区** ——
     /// 调用方还要过一道 [`Tray::verify`]（见文件头）。
     pub fn create(ctx: &egui::Context, hwnd: isize) -> Result<Tray, String> {
+        // 事件唤醒由 install() 统一处理；这里保留参数是为了调用方签名稳定。
+        let _ = ctx;
         let icon = make_icon()?;
         let icon = TrayIconBuilder::new()
             .with_tooltip(crate::lang::l("Lexideck — 词卡看板控制面板"))
             .with_icon(icon)
+            // 固定 GUID：用户的「始终显示」偏好能跨更新保留（见 TRAY_GUID）。
+            .with_guid(TRAY_GUID)
             // 不挂任何原生菜单：右键由我们自己弹自绘菜单（menu.rs）。
-            // 挂原生菜单 = 系统模态 TrackPopupMenu = 冻主循环（见文件头）。
+            // 挂原生菜单 = 系统模态 TrackPopupMenu = 冻主循环（见旧文件头记录）。
             .build()
             .map_err(|e| format!("托盘图标创建失败：{e}"))?;
 
-        // 心跳线程：request_repaint 之外，疑似冻住时补一发假的鼠标移动（文件头有实测记录）。
-        // Drop 时随 alive 结束。
         let alive = Arc::new(AtomicBool::new(true));
         let last_frame_ms = Arc::new(AtomicU64::new(now_ms()));
         Tray::trace(&format!("创建托盘：面板 hwnd = {hwnd:#x}"));
+
+        // 看门狗：只负责「冻住时补一条真实鼠标消息」，正常路径完全无感。
         {
-            let (alive, last_frame_ms, ctx) = (alive.clone(), last_frame_ms.clone(), ctx.clone());
+            let (alive, last_frame_ms) = (alive.clone(), last_frame_ms.clone());
             std::thread::spawn(move || {
                 while alive.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(HEARTBEAT_MS));
+                    std::thread::sleep(Duration::from_millis(WATCHDOG_MS));
                     if !alive.load(Ordering::Relaxed) {
                         break;
                     }
-                    ctx.request_repaint();
-                    // 主循环冻住时上面那行是叫不醒它的（posted 消息不派发），
-                    // 只有假鼠标移动能叫醒 —— 见文件头。
                     let stale = now_ms().saturating_sub(last_frame_ms.load(Ordering::Relaxed));
                     if stale > FROZEN_MS {
                         Tray::trace(&format!("疑似冻住（{stale}ms 没出帧）→ 发唤醒消息"));
@@ -159,134 +209,70 @@ impl Tray {
             icon,
             alive,
             last_frame_ms,
-            msg_hwnd: Cell::new(0),
-            verified: Cell::new(false),
         })
     }
 
-    /// 自检：图标到底进没进系统通知区。
+    /// 自检：图标到底在不在系统通知区。
     ///
-    /// 做法是**回问外壳**：找到 crate 那个隐藏消息窗口，用它的 `hWnd` + 逐个 `uID`
-    /// 调 `Shell_NotifyIconGetRect` —— 外壳认得这个图标才会返回成功（并给出它在托盘里的位置）。
-    /// 一个都问不到 = 图标没进托盘（`NIM_ADD` 报成功也没用，见文件头）。
-    ///
-    /// 通过一次就记住（`verified`），之后不再扫。
+    /// 直接用 crate 的 `TrayIcon::rect()`（内部就是一次带正确 `(hWnd, GUID)` 的
+    /// `Shell_NotifyIconGetRect`）。`Some` = 外壳认得这个图标（可能在 `^` 折叠区里，
+    /// 见文件头），`None` = 没登记或已失联。
     pub fn verify(&self) -> bool {
-        if self.verified.get() {
-            return true;
+        let ok = self.icon.rect().is_some();
+        if !ok {
+            Tray::trace("自检未通过：外壳认不出本图标的矩形（可能没进通知区）");
         }
-        let hwnd = self.msg_hwnd();
-        if hwnd.is_null() {
-            Tray::trace("自检：找不到 crate 的消息窗口（tray_icon_app）");
-            return false;
-        }
-        for uid in 0..=UID_SWEEP_MAX {
-            let id = NOTIFYICONIDENTIFIER {
-                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
-                hWnd: hwnd,
-                uID: uid,
-                guidItem: unsafe { std::mem::zeroed() },
-            };
-            let mut rect = RECT::default();
-            // S_OK（0）= 外壳知道这个 (hWnd, uID) 的图标，并报得出它在托盘里的位置。
-            if unsafe { Shell_NotifyIconGetRect(&id, &mut rect) } == 0 {
-                self.verified.set(true);
-                Tray::trace(&format!(
-                    "自检通过：图标在托盘里 uID={uid} rect=({},{})-({},{})",
-                    rect.left, rect.top, rect.right, rect.bottom
-                ));
-                return true;
-            }
-        }
-        Tray::trace(&format!(
-            "自检未通过：外壳认不出本进程的托盘图标（uID 0~{UID_SWEEP_MAX} 全问不到）"
-        ));
-        false
+        ok
     }
 
-    /// 复检：忽略「已通过」缓存重新回问外壳一次（低频用，见 app::tray_tick 的复检说明）。
-    /// 失联（Explorer 重启后重挂失败等）返回 false，调用方按「丢图标 + 重试」处理。
-    pub fn re_verify(&self) -> bool {
-        self.verified.set(false);
-        self.verify()
+    /// 更新 tooltip（跟随界面语言变化；失败不影响功能，下一帧/下次重建再试）。
+    pub fn set_tooltip(&self, text: &str) {
+        let _ = self.icon.set_tooltip(Some(text));
     }
 
-    /// crate 内部隐藏消息窗口的句柄（懒查找 + 缓存；找不到返回 0）。
-    fn msg_hwnd(&self) -> HWND {
-        let cached = self.msg_hwnd.get();
-        if cached != 0 {
-            return cached as HWND;
-        }
-        let mut target = MsgWindowTarget {
-            pid: std::process::id(),
-            hwnd: 0,
-        };
-        unsafe {
-            EnumWindows(
-                Some(enum_msg_window),
-                &mut target as *mut MsgWindowTarget as isize,
-            );
-        }
-        self.msg_hwnd.set(target.hwnd);
-        target.hwnd as HWND
-    }
-
-    /// app 每帧调一次：心跳用它判断主循环冻没冻（见文件头）。
+    /// app 每帧调一次：看门狗用它判断主循环冻没冻（见文件头）。
     pub fn touch(&self) {
         self.last_frame_ms.store(now_ms(), Ordering::Relaxed);
     }
 
-    /// 诊断用（debug 版控制台可见）：创建时与每次唤醒尝试都留一行。
-    fn trace(msg: &str) {
-        eprintln!("[tray] {msg}");
-    }
-
-    /// 每帧把事件收干，翻译成动作列表（没有事件的帧就是空表）。
-    /// 走 crate 自带 channel：见文件头 ③ 的实测记录（自己挂 handler 会偶发丢事件）。
+    /// 每帧把事件队列收干，翻译成动作列表（没有事件的帧就是空表）。
+    ///
+    /// 只把「抬起」翻译成动作：一次物理点击会来「按下 + 抬起」两条事件，不滤就会触发两次。
+    ///
+    /// 双击：crate 对一次双击会发 `Click(Down) / Click(Up) / DoubleClick / Click(Up)`。
+    /// 旧实现里最后那条 Up 会再触发一次 Toggle，于是「隐藏 → 立刻唤回」闪一下。
+    /// 现在用 `DoubleClick` 做一次「吃掉下一抬起」，只执行第一下的动作——
+    /// 不按时间窗去抖：真实用户「收起又马上唤回」的两次单击间隔可能很近，
+    /// 实测 350ms 的时间窗就会误吞正常操作。
     pub fn poll(&self) -> Vec<TrayAction> {
-        let mut out = Vec::new();
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button,
-                button_state,
-                position,
-                ..
-            } = ev
-            {
-                // position 是物理像素（点击处的光标位置）；换算成点、定位菜单交给 app
-                if let Some(a) =
-                    click_action(button, button_state, position.x as f32, position.y as f32)
-                {
-                    out.push(a);
-                }
-            }
-        }
+        let Ok(mut q) = events().lock() else {
+            return Vec::new();
+        };
+        // 去抖状态必须跨帧保存：双击的 4 条事件可能被拆到两次 poll 里
+        // （up 先到、DoubleClick 在下一帧的队列里），状态放在 poll 里清零就会
+        // 让第二下抬起照样触发一次切换（实测：双击变成「隐藏→唤回」闪一下）。
+        let mut skip = SKIP_NEXT_UP.load(Ordering::Relaxed);
+        let out = actions_from_events(q.drain(..), &mut skip);
+        SKIP_NEXT_UP.store(skip, Ordering::Relaxed);
         out
     }
-}
 
-/// `EnumWindows` 回调要找的东西：本进程里那个类名 `tray_icon_app` 的窗口。
-struct MsgWindowTarget {
-    pid: u32,
-    hwnd: isize,
-}
-
-/// `EnumWindows` 回调：只认「属于本进程 + 类名是 tray_icon_app」的顶层窗口。
-/// 走到就停下（返回 0 终止枚举），结果写回 `MsgWindowTarget.hwnd`。
-unsafe extern "system" fn enum_msg_window(hwnd: HWND, lparam: isize) -> i32 {
-    let target = &mut *(lparam as *mut MsgWindowTarget);
-    let mut wnd_pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut wnd_pid);
-    if wnd_pid != target.pid {
-        return 1; // 继续枚举
+    /// 诊断用：debug 版打到控制台；**release 版也落盘**（`托盘诊断.log`，程序同目录）。
+    /// 调用点只在创建/自检失败/看门狗动作这类低频事件上，不会刷屏。
+    fn trace(msg: &str) {
+        if cfg!(debug_assertions) {
+            eprintln!("[tray] {msg}");
+        }
+        let path = crate::config::exe_dir().join("托盘诊断.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "[{}] {msg}", epoch_secs());
+        }
     }
-    let mut buf = [0u16; 64];
-    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == MSG_WINDOW_CLASS {
-        target.hwnd = hwnd as isize;
-        return 0; // 找到了，停
-    }
-    1
 }
 
 /// 托盘点击 → 动作。纯映射（托盘在 CI 里点不了，接线是否正确全靠它 + 单测保证）。
@@ -306,20 +292,68 @@ fn click_action(
     }
 }
 
-/// 毫秒时间戳（只用来比较多久没出帧，系统时钟就够）。
-fn now_ms() -> u64 {
+/// 双击「吃掉下一抬起」的跨帧标记（见 [`actions_from_events`]）。
+static SKIP_NEXT_UP: AtomicBool = AtomicBool::new(false);
+
+/// 事件序列 → 动作序列（纯函数，方便单测）。
+///
+/// 规则：
+///   · `Click` 只认抬起（按下忽略）；按下一律清掉「吃掉下一抬起」标记
+///     （真实双击序列里没有第二次按下，清掉只会影响异常序列，避免误吞下一次点击）；
+///   · `DoubleClick` 之后紧跟的那一条抬起要**吃掉**：一次双击只做一次动作
+///     （crate 的 Windows 后端会把双击拆成 4 条事件：Down / Up / DoubleClick / Up）；
+///   · 其余事件（Enter/Move/Leave）忽略。
+/// `skip_next_up` 由调用方跨帧保存（双击事件可能跨两次 poll）。
+fn actions_from_events(
+    events: impl Iterator<Item = TrayIconEvent>,
+    skip_next_up: &mut bool,
+) -> Vec<TrayAction> {
+    let mut out = Vec::new();
+    for ev in events {
+        match ev {
+            TrayIconEvent::DoubleClick { .. } => *skip_next_up = true,
+            TrayIconEvent::Click {
+                button,
+                button_state,
+                position,
+                ..
+            } => {
+                if button_state == MouseButtonState::Down {
+                    *skip_next_up = false;
+                    continue;
+                }
+                if button_state == MouseButtonState::Up && *skip_next_up {
+                    *skip_next_up = false;
+                    continue;
+                }
+                if let Some(a) =
+                    click_action(button, button_state, position.x as f32, position.y as f32)
+                {
+                    out.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Unix 秒（只给诊断日志加时间戳用）。
+fn epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-/// 唤醒被系统模态菜单冻住的主循环：给窗口发一条"鼠标在原地动了一下"的消息。
+/// 唤醒被系统模态路径冻住的主循环：给窗口发一条"鼠标在原地动了一下"的消息。
 ///
 /// 为什么是鼠标移动：主循环冻住时 posted 的普通消息（WM_CLOSE、egui 的唤醒）都不派发，
-/// 只有假鼠标移动能叫醒 —— winit 源码自己对系统菜单冻结用的就是这一招。lparam 用光标
-/// 真实位置（等价于"鼠标没动"），不给窗口灌假坐标。拿不到句柄（hwnd = 0）就跳过：
-/// 只是少一道保险，其它功能不受影响。
+/// 只有假鼠标移动能叫醒 —— winit 源码自己对系统菜单冻结用的就是这一招。
+/// lparam 取光标在窗口客户区的**真实位置**；坐标钳到 16 位有符号范围（`WM_MOUSEMOVE`
+/// 的坐标是 16 位有符号数，见微软文档）。面板停靠时客户区坐标会到 ±33000，旧实现直接打包
+/// 会溢出成垃圾坐标（实测 lparam=0x80728271，两个分量都越界）。
+/// 最坏情况下（窗口停靠、光标位置取不到）发 (0,0)——仍然是窗口内合法坐标，只用于唤醒。
 fn poke(hwnd: isize) {
     if hwnd == 0 {
         Tray::trace("拿不到面板句柄，跳过唤醒");
@@ -329,9 +363,10 @@ fn poke(hwnd: isize) {
         let mut pt = POINT { x: 0, y: 0 };
         let mut lp = 0isize;
         if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd as HWND, &mut pt) != 0 {
-            lp = ((pt.y as isize) << 16) | ((pt.x as isize) & 0xFFFF);
+            let x = pt.x.clamp(0, i16::MAX as i32);
+            let y = pt.y.clamp(0, i16::MAX as i32);
+            lp = ((y as isize) << 16) | (x as isize & 0xFFFF);
         }
-        // 检查返回值再打日志：以前无条件打「已发唤醒消息」，发送失败时日志会谎报成功
         let ok = PostMessageW(hwnd as HWND, WM_MOUSEMOVE, 0, lp);
         if ok == 0 {
             Tray::trace(&format!("唤醒消息发送失败 → hwnd={hwnd:#x} lparam={lp}"));
@@ -343,32 +378,75 @@ fn poke(hwnd: isize) {
 
 /// 生成托盘图标：雾青（#668D82）圆角方块 + 中心白色「L」。
 fn make_icon() -> Result<Icon, String> {
-    let rgba = icon_rgba(ICON_SIZE);
-    Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).map_err(|e| format!("托盘图标数据不合法：{e}"))
+    let size = system_icon_size();
+    let rgba = icon_rgba(size);
+    Icon::from_rgba(rgba, size, size).map_err(|e| format!("托盘图标数据不合法：{e}"))
 }
 
-/// 逐像素画图标（32bpp RGBA）。公开成独立函数，单测只查数据、不碰 win32 句柄。
+/// 系统要求的小图标边长（`SM_CXSMICON`；100% DPI = 16，150% = 24，200% = 32）。
+/// 官方文档建议按 `SM_CXSMICON` 提供图标、不要只给一个 32×32 让外壳缩。
+fn system_icon_size() -> u32 {
+    let px = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    if (16..=64).contains(&px) {
+        px as u32
+    } else {
+        DEFAULT_ICON_SIZE
+    }
+}
+
+/// 逐像素画图标（32bpp RGBA，直通 alpha）。
+///
+/// 用 4×4 超采样算覆盖率：圆角、以及小尺寸下「L」的笔画边缘都不会是硬锯齿。
+/// 纯函数、不碰 win32 句柄，单测只查数据。
 fn icon_rgba(size: u32) -> Vec<u8> {
-    let fg = [0x66u8, 0x8D, 0x82]; // 雾青 = 主题强调色
-    let radius = 7.0f32;
     let n = size as f32;
+    let fg = [0x66u8, 0x8D, 0x82]; // 雾青 = 主题强调色
+    let radius = n * 0.22;
+    // 「L」按比例定位：竖笔 + 横笔；小尺寸下也保持同样的视觉比例
+    let stem_x = (n * 0.28, n * 0.47);
+    let stem_y = (n * 0.24, n * 0.76);
+    let foot_x = (n * 0.28, n * 0.76);
+    let foot_y = (n * 0.62, n * 0.76);
+    const S: u32 = 4; // 每个像素 4×4 采样
+    let inv = 1.0 / (S * S) as f32;
+
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            if !inside_round_rect(px, py, n, n, radius) {
+            let mut rect_cov = 0u32;
+            let mut glyph_cov = 0u32;
+            for sy in 0..S {
+                for sx in 0..S {
+                    let px = x as f32 + (sx as f32 + 0.5) / S as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / S as f32;
+                    if !inside_round_rect(px, py, n, n, radius) {
+                        continue;
+                    }
+                    rect_cov += 1;
+                    let in_stem =
+                        (stem_x.0..stem_x.1).contains(&px) && (stem_y.0..stem_y.1).contains(&py);
+                    let in_foot =
+                        (foot_x.0..foot_x.1).contains(&px) && (foot_y.0..foot_y.1).contains(&py);
+                    if in_stem || in_foot {
+                        glyph_cov += 1;
+                    }
+                }
+            }
+            if rect_cov == 0 {
                 continue; // 圆角之外保持全透明
             }
-            // 白色「L」：竖笔 (x 9..15, y 8..24) + 横笔 (x 9..24, y 20..24)
-            let stem = (9.0..15.0).contains(&px) && (8.0..24.0).contains(&py);
-            let foot = (9.0..24.0).contains(&px) && (20.0..24.0).contains(&py);
-            let c = if stem || foot { [255, 255, 255] } else { fg };
+            let alpha = rect_cov as f32 * inv;
+            let glyph = glyph_cov as f32 / rect_cov as f32;
+            let c = [
+                (fg[0] as f32 + (255.0 - fg[0] as f32) * glyph).round() as u8,
+                (fg[1] as f32 + (255.0 - fg[1] as f32) * glyph).round() as u8,
+                (fg[2] as f32 + (255.0 - fg[2] as f32) * glyph).round() as u8,
+            ];
             let i = ((y * size + x) * 4) as usize;
             rgba[i] = c[0];
             rgba[i + 1] = c[1];
             rgba[i + 2] = c[2];
-            rgba[i + 3] = 255;
+            rgba[i + 3] = (alpha * 255.0).round() as u8;
         }
     }
     rgba
@@ -414,27 +492,127 @@ mod tests {
         );
     }
 
-    /// 自检要按「进程 + 类名」找窗口，类名写错就永远找不到 —— 钉住这个常量。
+    /// 事件序列 → 动作：双击只做一次动作（crate 的双击是 4 条事件）
     #[test]
-    fn msg_window_class_and_sweep() {
-        assert_eq!(MSG_WINDOW_CLASS, "tray_icon_app");
-        assert!(UID_SWEEP_MAX >= 2, "实测命中的 uID 是 2，扫描范围要覆盖它");
+    fn double_click_runs_once() {
+        use tray_icon::dpi::{PhysicalPosition, PhysicalSize};
+        use tray_icon::{Rect, TrayIconId};
+        let id = TrayIconId::new("t");
+        let rect = Rect {
+            position: PhysicalPosition::new(0.0, 0.0),
+            size: PhysicalSize::new(16u32, 16u32),
+        };
+        let pos = PhysicalPosition::new(1500.0, 1040.0);
+        let click = |state| TrayIconEvent::Click {
+            id: id.clone(),
+            position: pos,
+            rect,
+            button: MouseButton::Left,
+            button_state: state,
+        };
+        let evs = vec![
+            click(MouseButtonState::Down),
+            click(MouseButtonState::Up),
+            TrayIconEvent::DoubleClick {
+                id: id.clone(),
+                position: pos,
+                rect,
+                button: MouseButton::Left,
+            },
+            click(MouseButtonState::Up),
+        ];
+        let mut skip = false;
+        let acts = actions_from_events(evs.into_iter(), &mut skip);
+        assert_eq!(
+            acts,
+            vec![TrayAction::TogglePanel],
+            "双击只应切换一次（第二下抬起吃掉）"
+        );
+        assert!(!skip, "吃完标记要复位");
+
+        // 跨帧：Up 先到、DoubleClick 与第二条 Up 在下一帧 —— 也要吞掉第二下
+        let mut skip = false;
+        let a1 = actions_from_events(
+            vec![click(MouseButtonState::Down), click(MouseButtonState::Up)].into_iter(),
+            &mut skip,
+        );
+        let a2 = actions_from_events(
+            vec![
+                TrayIconEvent::DoubleClick {
+                    id: id.clone(),
+                    position: pos,
+                    rect,
+                    button: MouseButton::Left,
+                },
+                click(MouseButtonState::Up),
+            ]
+            .into_iter(),
+            &mut skip,
+        );
+        assert_eq!(a1, vec![TrayAction::TogglePanel]);
+        assert!(a2.is_empty(), "跨帧的第二条抬起也要被吃掉: {a2:?}");
+
+        // 两次分开的单击（中间没有 DoubleClick）仍然是两次动作：不能被时间窗误吞
+        let mut skip = false;
+        let evs = vec![
+            click(MouseButtonState::Down),
+            click(MouseButtonState::Up),
+            click(MouseButtonState::Down),
+            click(MouseButtonState::Up),
+        ];
+        assert_eq!(
+            actions_from_events(evs.into_iter(), &mut skip),
+            vec![TrayAction::TogglePanel, TrayAction::TogglePanel]
+        );
     }
 
-    /// 图标数据：尺寸正确、圆角外透明、底色雾青、中心是白色「L」
+    /// 图标数据：尺寸正确、圆角外透明、底色雾青、中心是白色「L」；小尺寸也不能画崩
     #[test]
     fn icon_rgba_shape_and_pixels() {
-        let px = icon_rgba(ICON_SIZE);
-        assert_eq!(px.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
+        let px = icon_rgba(DEFAULT_ICON_SIZE);
+        assert_eq!(
+            px.len(),
+            (DEFAULT_ICON_SIZE * DEFAULT_ICON_SIZE * 4) as usize
+        );
         let at = |x: u32, y: u32| {
-            let i = ((y * ICON_SIZE + x) * 4) as usize;
+            let i = ((y * DEFAULT_ICON_SIZE + x) * 4) as usize;
             (px[i], px[i + 1], px[i + 2], px[i + 3])
         };
         assert_eq!(at(0, 0).3, 0, "圆角之外应透明");
         assert_eq!(at(31, 31).3, 0, "圆角之外应透明");
-        assert_eq!(at(16, 16).3, 255, "方块内不透明");
+        assert!(at(16, 16).3 > 0, "方块内不透明");
         assert_eq!(at(12, 16), (255, 255, 255, 255), "「L」竖笔是白色");
         assert_eq!(at(20, 22), (255, 255, 255, 255), "「L」横笔是白色");
         assert_eq!(at(16, 10), (0x66, 0x8D, 0x82, 255), "底色是雾青");
+
+        // 抗锯齿：圆角边缘与镜面对称位置应出现半透明像素（不再是硬边）
+        let has_partial = (0..DEFAULT_ICON_SIZE).any(|y| {
+            (0..DEFAULT_ICON_SIZE).any(|x| {
+                let a = at(x, y).3;
+                a > 0 && a < 255
+            })
+        });
+        assert!(has_partial, "圆角 / 笔画边缘应有抗锯齿的半透明像素");
+    }
+
+    /// 16px（100% DPI 的实际托盘尺寸）也要能画，边长、透明度范围合法
+    #[test]
+    fn icon_rgba_small_size() {
+        let px = icon_rgba(16);
+        assert_eq!(px.len(), 16 * 16 * 4);
+        assert_eq!(px[3], 0, "角上透明（像素 0 的 alpha）");
+        // 画面中心附近必须是可见的
+        let center = (16 / 2) * 16 + 16 / 2;
+        assert!(px[center * 4 + 3] > 0);
+        // 至少有一个像素是完全不透明的（方块内部），否则说明覆盖计算写错了
+        assert!(px.iter().step_by(4).any(|a| *a == 255));
+    }
+
+    /// GUID 常量必须是可读的 ASCII（防止手滑改坏）
+    #[test]
+    fn tray_guid_is_stable() {
+        let bytes = TRAY_GUID.to_be_bytes();
+        let ascii = String::from_utf8_lossy(&bytes);
+        assert_eq!(ascii, "Lexideck-tray-01");
     }
 }

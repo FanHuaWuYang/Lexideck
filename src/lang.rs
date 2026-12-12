@@ -315,8 +315,94 @@ static EN_TABLE: &[(&str, &str)] = &[
     ("导入冲突 · {i} / {n}", "Import conflict · {i} / {n}"),
     ("「{word}」在主库里已经存在，内容和这份文件里的不一样：", "\"{word}\" already exists in the library with different content:"),
     ("「全部」= 本次导入剩下的 {n} 条不再逐条询问", "\"All\" = don't ask again for the remaining {n} items in this import"),
+    (
+        "「全部」= 对本次剩下的 {n} 条沿用同一选择；「取消导入」= 放弃本次导入，主库不动（也可以按 ESC）",
+        "\"All\" applies the same choice to the remaining {n}; \"Cancel import\" abandons this import and leaves the library unchanged (ESC also works)",
+    ),
+    ("取消导入", "Cancel import"),
+    ("知道了", "Got it"),
+    ("已取消导入「{f}」，主库未改动", "Import of \"{f}\" cancelled; the library is unchanged"),
+    (
+        "导入已中止：这期间主库被外部改过，请再导入一次",
+        "Import aborted: the library changed on disk meanwhile; please import again",
+    ),
+    (
+        "导入已中止：主库被外部改动，本次选择未应用",
+        "Import aborted: the library changed on disk; your choices were not applied",
+    ),
+    (
+        "导入已中止：主库文件现在读不懂，先修好或删掉 lexideck.json 再来（本次选择已保留）",
+        "Import aborted: the library file cannot be parsed; fix or delete lexideck.json first (your choices are kept)",
+    ),
+    (
+        "导入已中止：主库文件当前不在，已拒绝写入（本次选择已保留，文件回来后重试）",
+        "Import aborted: the library file is missing, so nothing was written (your choices are kept; retry once it is back)",
+    ),
+    ("正在重试托盘图标…", "Retrying the tray icon…"),
+    (
+        "托盘不可用：再点一次关闭将直接退出程序（先把程序放到普通文件夹再试）",
+        "Tray unavailable: closing once more will quit the app (try moving the program to an ordinary folder first)",
+    ),
+    (
+        "托盘不可用，面板保持显示：可把程序换到普通文件夹后重试，或用设置页的「打开任务栏设置」",
+        "Tray unavailable; the panel stays visible. Move the program to an ordinary folder and retry, or use \"Open taskbar settings\" in Settings",
+    ),
+    (
+        "托盘当前不可用（图标没能注册）：关闭面板会变成「直接退出」。把程序放到普通文件夹后点「重试托盘图标」；仍不行就切换成「直接退出」，避免误以为驻留。",
+        "The tray is currently unavailable (the icon could not be registered), so closing the panel will quit the app. Move the program to an ordinary folder and click \"Retry tray icon\"; if that still fails, switch to \"Quit\" so the behavior is honest.",
+    ),
+    ("重试托盘图标", "Retry tray icon"),
+    ("键盘", "Keys"),
+    (
+        "弹出 Windows 触摸键盘（一体机没有实体键盘时用）",
+        "Open the Windows touch keyboard (for touchscreens without a physical keyboard)",
+    ),
+    (
+        "没能拉起屏幕键盘（tabtip/osk 都不可用），请用实体键盘输入",
+        "Could not start the on-screen keyboard (neither tabtip nor osk is available); please use a physical keyboard",
+    ),
     ("自启动只在登录后把程序拉起来，卡片照常按今天该显示的词上屏；把启动项里这一条删掉就等于关闭。", "Startup only launches the app after sign-in; cards still follow today's schedule. Removing the startup entry is the same as turning it off."),
     ("托盘图标去哪了：Windows 11 默认把新图标收进任务栏右下角的 ^ 折叠区，不进常驻区（程序自己抢不进去）。", "Where did the tray icon go: Windows 11 puts new icons into the ^ overflow area at the bottom-right of the taskbar by default — apps cannot pin themselves there."),
-    ("注意：托盘图标未能进入系统通知区（外壳静默拒绝了它）——已按「无托盘」处理并自动重试；已知一类原因是程序所在的文件夹，把程序换到其他文件夹通常可立即恢复", "Note: the tray icon did not reach the notification area (silently rejected by the shell) — treated as \"no tray\" and retrying automatically. A known trigger is the program folder; moving the program to another folder usually fixes it immediately."),
+    ("注意：托盘图标没能进入系统通知区（外壳静默拒绝了它）——已按「没有托盘」处理并自动重试；已知一类原因是程序所在的文件夹，把程序换到别的文件夹通常立刻恢复", "Note: the tray icon did not reach the notification area (silently rejected by the shell) — treated as \"no tray\" and retrying automatically. A known trigger is the program folder; moving the program to another folder usually fixes it immediately."),
     ("托盘图标失联了（系统可能重启过桌面）——已按「没有托盘」处理并自动重建", "The tray icon went missing (the desktop shell may have restarted) — treated as \"no tray\" and rebuilt automatically"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 关键界面文案必须有英文条目：`l()` 查不到就回退中文，英文界面会混进中文。
+    /// 评审抓过一次「托盘没能进入通知区」两条文案差一个字导致漏翻——这里把
+    /// 托盘/导入/触屏新增的关键字固定下来，防止以后改文案时漂移。
+    #[test]
+    fn critical_keys_have_english() {
+        let keys: &[&str] = &[
+            "取消导入",
+            "知道了",
+            "已取消导入「{f}」，主库未改动",
+            "导入已中止：这期间主库被外部改过，请再导入一次",
+            "导入已中止：主库被外部改动，本次选择未应用",
+            "导入已中止：主库文件现在读不懂，先修好或删掉 lexideck.json 再来（本次选择已保留）",
+            "导入已中止：主库文件当前不在，已拒绝写入（本次选择已保留，文件回来后重试）",
+            "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
+            "面板已唤回",
+            "正在重试托盘图标…",
+            "托盘不可用：再点一次关闭将直接退出程序（先把程序放到普通文件夹再试）",
+            "托盘不可用，面板保持显示：可把程序换到普通文件夹后重试，或用设置页的「打开任务栏设置」",
+            "托盘当前不可用（图标没能注册）：关闭面板会变成「直接退出」。把程序放到普通文件夹后点「重试托盘图标」；仍不行就切换成「直接退出」，避免误以为驻留。",
+            "重试托盘图标",
+            "键盘",
+            "弹出 Windows 触摸键盘（一体机没有实体键盘时用）",
+            "没能拉起屏幕键盘（tabtip/osk 都不可用），请用实体键盘输入",
+            "注意：托盘图标没能进入系统通知区（外壳静默拒绝了它）——已按「没有托盘」处理并自动重试；已知一类原因是程序所在的文件夹，把程序换到别的文件夹通常立刻恢复",
+            "托盘图标失联了（系统可能重启过桌面）——已按「没有托盘」处理并自动重建",
+            "「全部」= 对本次剩下的 {n} 条沿用同一选择；「取消导入」= 放弃本次导入，主库不动（也可以按 ESC）",
+        ];
+        for k in keys {
+            assert!(
+                EN_TABLE.iter().any(|(zh, _)| *zh == *k),
+                "缺少英文词条（英文界面会回退中文）: {k}"
+            );
+        }
+    }
+}

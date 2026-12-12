@@ -45,7 +45,7 @@ pub fn draw(
         // 锚点 = 窗口位置（全程不变）；起点 = 最近一次触点的屏幕位置。
         // 都是"只取一次"的常数，之后纯靠 WM_TOUCH 的屏幕坐标推进 ——
         // 不掺窗口内坐标，就不会和窗口移动互相污染（见 window::last_touch_screen_px）。
-        drag_state.start = window::pos_now_px(hwnd).zip(window::last_touch_screen_px(hwnd));
+        drag_state.start = window::pos_now_px(hwnd).zip(window::last_touch_screen_px_any(hwnd));
         drag_state.by_touch = ctx.input(|i| i.any_touches());
     }
     if drag.dragged() {

@@ -77,11 +77,14 @@ impl Session {
 
     /// 处理一条冲突；"全部 X" 会把剩下的一次性做完，之后 `has_conflict()` 即为 false
     pub fn resolve(&mut self, choice: Choice) {
+        // 会话已经处理完还收到选择（比如 UI 同一帧点了两下）时什么都不做：
+        // 旧实现里 `Skip` 会给 skipped 多加一次，结果清单数字就虚了。
+        if self.conflicts.is_empty() {
+            return;
+        }
         match choice {
             Choice::Skip => {
-                if !self.conflicts.is_empty() {
-                    self.conflicts.remove(0);
-                }
+                self.conflicts.remove(0);
                 self.skipped += 1;
             }
             Choice::Replace => {
@@ -103,11 +106,19 @@ impl Session {
     }
 
     /// 生成新词库 + 结果清单（不改动传入的 base）
+    ///
+    /// `adds` 会再按**当前** base 过滤一次：会话是导入开始时基于旧库算的，
+    /// 期间主库可能被外部程序改过（`poll_library` 会重载并作废会话，但那是尽力而为）。
+    /// 不加这一道，过期计划会把同名词重复 push 进库，整个库下次加载都会被判「读不懂」。
     pub fn apply(&self, base: &Deck) -> (Deck, Summary) {
         let mut next = base.clone();
         next.version = 1;
+        let mut adds_done = 0usize;
         for e in &self.adds {
-            next.words.push(e.clone());
+            if deck::find_index(&next, &e.word).is_none() {
+                next.words.push(e.clone());
+                adds_done += 1;
+            }
         }
         for e in &self.replaced {
             match deck::find_index(&next, &e.word) {
@@ -128,7 +139,7 @@ impl Session {
         let (dt_added, dt_dupe) =
             deck::merge_display_time(&mut next.display_time, self.display_in.clone());
         let summary = Summary {
-            adds: self.adds.len(),
+            adds: adds_done,
             dupes: self.dupes,
             replaced: self.replaced.len(),
             skipped: self.skipped,
@@ -262,6 +273,45 @@ mod tests {
         let s = Session::new("f.json".into(), incoming, &base.words);
         let _ = s.apply(&base);
         assert_eq!(base.words.len(), 1);
+    }
+
+    /// 会话过期（导入开始时没有、提交前主库被别人加了同名词）：不再重复 push，
+    /// 否则会写出「同名词重复」的库，下次加载整库被判读不懂。
+    #[test]
+    fn stale_adds_are_filtered_against_current_base() {
+        let base_before = deck_of(vec![entry("seek", "寻找")]);
+        let incoming = deck_of(vec![entry("gain", "获得")]);
+        let s = Session::new("f.json".into(), incoming, &base_before.words);
+        assert!(!s.has_conflict());
+        // 提交前主库被外部改成「已经有 gain」
+        let base_now = deck_of(vec![entry("seek", "寻找"), entry("gain", "外部加的")]);
+        let (next, sum) = s.apply(&base_now);
+        assert_eq!(next.words.len(), 2, "不能出现同名词两条");
+        assert_eq!(sum.adds, 0, "实际新增是 0");
+        assert_eq!(
+            deck::find(&next, "gain").unwrap().senses[0].meaning,
+            "外部加的"
+        );
+    }
+
+    /// 会话处理完之后再收到选择（同帧双点 / 旧缓存 UI）：不重复计数
+    #[test]
+    fn resolve_after_session_finished_is_noop() {
+        let base = deck_of(vec![entry("a", "旧")]);
+        let mut s = Session::new(
+            "f.json".into(),
+            deck_of(vec![entry("a", "新")]),
+            &base.words,
+        );
+        assert_eq!(s.total_conflicts(), 1);
+        s.resolve(Choice::Skip);
+        assert!(!s.has_conflict());
+        s.resolve(Choice::Skip);
+        s.resolve(Choice::Replace);
+        s.resolve(Choice::SkipAll);
+        s.resolve(Choice::ReplaceAll);
+        let (_, sum) = s.apply(&base);
+        assert_eq!((sum.skipped, sum.replaced), (1, 0));
     }
 
     /// 展示时间：同样的日期段算重复，不同的追加
