@@ -56,6 +56,39 @@ impl CloseAction {
     }
 }
 
+/// 控制面板的轮廓风格：圆角（LATTICE 的柔和卡片）或直角（COMMAND DECK 的秩序感）。
+/// 只影响控制面板；桌面上的浮窗词卡保持原有的直角 + 右侧色条版式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CornerStyle {
+    #[default]
+    Rounded,
+    Square,
+}
+
+impl CornerStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CornerStyle::Rounded => "rounded",
+            CornerStyle::Square => "square",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CornerStyle::Rounded => "圆角",
+            CornerStyle::Square => "直角",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CornerStyle> {
+        match s.trim().to_lowercase().as_str() {
+            "rounded" | "round" | "radius" | "圆角" => Some(CornerStyle::Rounded),
+            "square" | "sharp" | "直角" => Some(CornerStyle::Square),
+            _ => None,
+        }
+    }
+}
+
 /// 老设置里 `always_on_top` 这类开关的宽松解析
 fn parse_bool(s: &str) -> bool {
     matches!(s.trim().to_lowercase().as_str(), "true" | "1" | "on" | "是")
@@ -79,11 +112,16 @@ pub struct Config {
     pub vsync: bool,
     /// 关闭面板窗口时的行为：驻留托盘（默认）/ 直接退出（P3a）
     pub close_action: CloseAction,
+    /// 是否已经向用户说明过托盘图标位置（Windows 11 默认收进 `^` 折叠区）。
+    /// 只在第一次「关闭到托盘」前弹一次定位提示；确认或打开过任务栏设置后置 true。
+    pub tray_hint_seen: bool,
     /// 开机自启动的**意图**（P3b）：设置页的开关状态显示的是注册表事实（`autostart::query`），
     /// 这一份只在「注册表里没有、但设置里记着要开」时提示用户重新登记（比如整个文件夹拷到新机器）。
     pub autostart: bool,
     /// 主题："plain" | "wuling" | "yellow"
     pub theme: String,
+    /// 控制面板轮廓：圆角（默认）/ 直角；旧设置没有这一项时沿用圆角。
+    pub corner_style: CornerStyle,
     /// 界面语言："zh"（默认）| "en"；见 src/lang.rs
     pub lang: String,
     /// 当前在桌面上的卡片（词条 word，小写；顺序 = 平铺顺序）
@@ -102,8 +140,10 @@ impl Default for Config {
             passthrough: false,
             vsync: true,
             close_action: CloseAction::Tray,
+            tray_hint_seen: false,
             autostart: false,
             theme: "plain".into(),
+            corner_style: CornerStyle::Rounded,
             lang: "zh".into(),
             shown: Vec::new(),
         }
@@ -194,6 +234,10 @@ pub fn load(path: &Path) -> Config {
                     cfg.close_action = a;
                 }
             }
+            "tray_hint_seen" => {
+                // 旧设置没有这一项 = 还没提示过（首次收进托盘前说明一次）
+                cfg.tray_hint_seen = parse_bool(val);
+            }
             // 开机自启动（P3b）：这里只是「人的意图」，开关的真实状态看注册表
             "autostart" => {
                 cfg.autostart = parse_bool(val);
@@ -208,6 +252,11 @@ pub fn load(path: &Path) -> Config {
             }
             "theme" => {
                 cfg.theme = val.to_string();
+            }
+            "corner_style" => {
+                if let Some(style) = CornerStyle::parse(val) {
+                    cfg.corner_style = style;
+                }
             }
             "lang" => {
                 cfg.lang = match val.trim().to_ascii_lowercase().as_str() {
@@ -261,8 +310,10 @@ pub fn save(path: &Path, cfg: &Config) {
     s.push_str(&format!("passthrough = {}\n", cfg.passthrough));
     s.push_str(&format!("vsync = {}\n", cfg.vsync));
     s.push_str(&format!("close_action = {}\n", cfg.close_action.as_str()));
+    s.push_str(&format!("tray_hint_seen = {}\n", cfg.tray_hint_seen));
     s.push_str(&format!("autostart = {}\n", cfg.autostart));
     s.push_str(&format!("theme = {}\n", cfg.theme));
+    s.push_str(&format!("corner_style = {}\n", cfg.corner_style.as_str()));
     s.push_str(&format!("lang = {}\n", cfg.lang));
     s.push_str(&format!(
         "shown = {}\n",
@@ -407,6 +458,35 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// 托盘定位提示的一次性标记：旧设置缺省为 false；保存/读取往返；非法值退回 false。
+    #[test]
+    fn tray_hint_seen_round_trips_and_defaults_to_unseen() {
+        let dir = std::env::temp_dir().join(format!(
+            "lexideck-test-cfg-tray-hint-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("设置.txt");
+        let _ = std::fs::remove_file(&p);
+
+        let mut c = Config::default();
+        assert!(!c.tray_hint_seen, "没有看过定位提示时应先提示");
+        c.tray_hint_seen = true;
+        save(&p, &c);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("tray_hint_seen = true"), "{text}");
+        assert!(load(&p).tray_hint_seen);
+
+        // 旧文件没有新键：按「未看过」处理，升级后仍提示一次。
+        std::fs::write(&p, "close_action = tray\n").unwrap();
+        assert!(!load(&p).tray_hint_seen);
+
+        // 读不懂就退回 false，不把误值当成「已提示」。
+        std::fs::write(&p, "tray_hint_seen = maybe\n").unwrap();
+        assert!(!load(&p).tray_hint_seen);
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// 两档的解析本身：只认 tray/exit（含对应中文），其余给 None
     #[test]
     fn close_action_parse_rejects_unknown() {
@@ -450,6 +530,37 @@ mod tests {
         }
         std::fs::write(&p, "autostart = 乱写\n").unwrap();
         assert!(!load(&p).autostart, "读不懂 = 不开");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn corner_style_round_trips_defaults_rounded_and_ignores_bad_values() {
+        let dir =
+            std::env::temp_dir().join(format!("lexideck-test-cfg-corners-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("设置.txt");
+        let _ = std::fs::remove_file(&p);
+
+        let mut c = Config::default();
+        assert_eq!(c.corner_style, CornerStyle::Rounded, "旧设置缺省为圆角");
+
+        c.corner_style = CornerStyle::Square;
+        save(&p, &c);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("corner_style = square"), "{text}");
+        assert_eq!(load(&p).corner_style, CornerStyle::Square);
+
+        // 旧版设置文件没有 corner_style，读出来仍是圆角。
+        std::fs::write(&p, "theme = wuling\nlang = zh\n").unwrap();
+        assert_eq!(load(&p).corner_style, CornerStyle::Rounded);
+        // 无法识别的值不覆盖默认，也不会让整个设置文件读取失败。
+        std::fs::write(&p, "corner_style = ???\nwindow_w = 1100\n").unwrap();
+        let back = load(&p);
+        assert_eq!(back.corner_style, CornerStyle::Rounded);
+        assert_eq!(back.window_w, 1100.0);
+        assert_eq!(CornerStyle::parse(" 方角 "), None);
+        assert_eq!(CornerStyle::parse(" ROUND "), Some(CornerStyle::Rounded));
+        assert_eq!(CornerStyle::parse("直角"), Some(CornerStyle::Square));
         let _ = std::fs::remove_file(&p);
     }
 }

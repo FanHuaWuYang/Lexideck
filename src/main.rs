@@ -18,6 +18,7 @@ mod import;
 mod lang;
 mod library;
 mod menu;
+mod qa;
 mod schedule;
 mod single;
 mod svg_icon;

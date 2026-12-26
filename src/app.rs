@@ -148,7 +148,6 @@ pub struct LexideckApp {
     last_poll: Instant,
     last_persist: Instant,
     placed: bool,
-    applied_theme: Option<ThemeKind>,
     confirm_exit: bool,
     // ── 托盘（P3a；2026-12 重构见 tray.rs 文件头）──
     /// 托盘句柄（第一帧懒创建；建不起来时为 None，关闭行为按「退出」处理）
@@ -167,6 +166,11 @@ pub struct LexideckApp {
     /// 托盘图标当前是否确认可用（缓存值：自检/复检/关窗前的现查会更新它）。
     /// 设置页用它提示「托盘不可用时关闭=退出」，见 control::Ctx::tray_ready。
     tray_ready: bool,
+    /// 首次收进托盘前的定位提示是否正在显示（关闭拦截置位；弹窗按钮或收进托盘后清掉）。
+    tray_hint: bool,
+    /// 仅验收：隐藏窗口真实帧导出；正常启动为 None。
+    qa_shot: Option<crate::qa::QaShot>,
+    qa_frame: u64,
     /// 托盘 tooltip 当前用的语言（语言切换后要重设 tooltip；创建时逻辑帧可能早于 ui）
     tray_lang: Option<crate::lang::Lang>,
     /// 面板窗口当前是否可见（每帧从「是否停靠 + 是否最小化」推导，见 logic）。
@@ -233,7 +237,7 @@ impl LexideckApp {
     const PARK_POS: egui::Pos2 = egui::Pos2::new(-32000.0, -32000.0);
 
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
-        setup_fonts(cc);
+        control::sync_appearance(&cc.egui_ctx, ThemeKind::parse(&cfg.theme), cfg.corner_style);
         let path = library::lib_path();
         let loaded = library::load(&path);
         let (lib, warns, corrupt, missing) =
@@ -243,6 +247,8 @@ impl LexideckApp {
         let sc_path = schedule::state_path();
         let (sc, sc_ok) = schedule::load_state(&sc_path);
         let today = schedule::today();
+        let qa_shot = crate::qa::shot_from_env();
+        let qa_page = crate::qa::page_from_env();
         // 托盘事件处理器：进程内只能装一次（图标重建不换处理器）。
         // 作用：托盘事件一到就 request_repaint —— 点图标立刻出帧，不再等心跳。
         tray::install(&cc.egui_ctx);
@@ -260,7 +266,13 @@ impl LexideckApp {
             screen: Screen::Auto, // 启动按今日展示上屏（不再直接用 cfg.shown）
             confirm_at: None,
             warns,
-            panel: PanelState::default(),
+            panel: {
+                let mut p = PanelState::default();
+                if let Some(tab) = qa_page {
+                    p.tab = tab;
+                }
+                p
+            },
             selected: HashSet::new(),
             expanded: HashSet::new(),
             word_rows_cache: None,
@@ -275,7 +287,6 @@ impl LexideckApp {
             last_poll: Instant::now(),
             last_persist: Instant::now(),
             placed: false,
-            applied_theme: None,
             confirm_exit: false,
             tray: None,
             tray_attempts: 0,
@@ -284,6 +295,9 @@ impl LexideckApp {
             tray_check_tries: 0,
             tray_recheck_at: None,
             tray_ready: false,
+            tray_hint: false,
+            qa_shot,
+            qa_frame: 0,
             tray_lang: None,
             panel_visible: true,
             parked: false,
@@ -301,6 +315,23 @@ impl LexideckApp {
         app.lib_mtime = library::mtime(&app.lib_path);
         app.prune_selection();
         app.prune_state();
+        // 验收预置只在显式设置环境变量时生效：用于稳定复现任选/展开态的真实截图。
+        let qa_select = crate::qa::select_first_from_env();
+        if qa_select > 0 {
+            for e in app.lib.words.iter().take(qa_select) {
+                app.selected.insert(e.key());
+            }
+        }
+        if let Some(key) = crate::qa::expand_key_from_env() {
+            let key = if key.is_empty() {
+                app.lib.words.first().map(|e| e.key()).unwrap_or_default()
+            } else {
+                key
+            };
+            if !key.is_empty() {
+                app.expanded.insert(key);
+            }
+        }
         app
     }
 
@@ -576,6 +607,19 @@ impl LexideckApp {
                 }
             })
             .collect()
+    }
+
+    /// 卡片页的实时预览：只取当前真正上屏的第一张，使用与浮窗相同的 hide 集合。
+    fn build_preview(&self, card_rows: &[CardRow]) -> Option<control::PreviewCard> {
+        let row = card_rows.first()?;
+        let key = row.word.trim().to_lowercase();
+        let entry = self.lib.words.iter().find(|w| w.key() == key)?;
+        Some(control::PreviewCard::from_entry(
+            entry,
+            &row.hide,
+            &row.range_label,
+            &row.source,
+        ))
     }
 
     /// 排期页的一行 = 主库里一个词的一段日期（主库顺序，先导入的在前）
@@ -992,6 +1036,7 @@ impl LexideckApp {
     fn hide_panel(&mut self, ctx: &egui::Context) {
         // 收进托盘时菜单没有继续存在的理由（它是独立视口，会一直浮在桌面最上层）
         self.menu_open = false;
+        self.tray_hint = false;
         // 最小化时先还原：否则接下来的 OuterPosition 落不实，面板会停在
         // 「最小化 + 屏外 + 无任务栏按钮」的死状态（唤回时也解不开）。
         if Self::minimized(ctx) {
@@ -1100,6 +1145,13 @@ impl LexideckApp {
             if eframe_req {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
+            // 第一次收进托盘前，先让用户知道 Win11 把新图标放在 `^` 折叠区；
+            // 不说明就隐藏，会觉得程序「关没了」。确认过一次后走原路径，不再打断。
+            if !self.cfg.tray_hint_seen {
+                self.tray_hint = true;
+                ctx.request_repaint();
+                return;
+            }
             self.hide_panel(ctx);
             self.status = Some(
                 crate::lang::l(
@@ -1174,6 +1226,11 @@ impl LexideckApp {
     /// **创建失败会重试**：前几次每 2 秒试一遍，之后每分钟补试一次，成功即恢复正常并把
     /// 重试计数清零。原先「失败只写一句 status、不重试」会让一次瞬时失败毁掉整轮托盘。
     fn tray_tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // 隐藏验收：不向系统通知区注册任何图标，同时把托盘视为就绪，避免验收帧被环境提示污染。
+        if crate::qa::hidden() {
+            self.tray_ready = true;
+            return;
+        }
         // 关闭钩子：幂等挂一次（面板窗口理论上不会重建，但句柄变化时要重挂）。
         // 只在**挂成功**时缓存句柄：SetWindowSubclass 偶发失败时下一帧会重试，
         // 而不是静默退化成「最小化时关窗口由 eframe 直接处理」。
@@ -1424,11 +1481,60 @@ impl LexideckApp {
             }
         }
         if res.open_taskbar_settings {
+            // 用户已经看到「其他系统托盘图标」在哪，首次定位提示不必再挡一次关闭。
+            self.cfg.tray_hint_seen = true;
+            config::save(&config::settings_path(), &self.cfg);
             open_taskbar_settings();
             self.status = Some(
-                "已打开「任务栏」设置：把 Lexideck 从「其他系统托盘图标」里打开，图标就常驻了"
-                    .into(),
+                crate::lang::l(
+                    "已打开「任务栏」设置：把 Lexideck 从「其他系统托盘图标」里打开，图标就常驻了",
+                )
+                .into(),
             );
+        }
+        if let Some(action) = res.tray_hint_action {
+            match action {
+                control::TrayHintAction::OpenSettings => {
+                    // 记住「已经说明过」，但弹窗保持显示：用户从设置页回来后，
+                    // 还要能选择「收进托盘」或「暂不隐藏」。
+                    self.cfg.tray_hint_seen = true;
+                    config::save(&config::settings_path(), &self.cfg);
+                    open_taskbar_settings();
+                    self.status = Some(
+                        crate::lang::l(
+                            "已打开「任务栏」设置：把 Lexideck 从「其他系统托盘图标」里打开，图标就常驻了",
+                        )
+                        .into(),
+                    );
+                }
+                control::TrayHintAction::Dismiss => {
+                    self.tray_hint = false;
+                    self.status = Some(crate::lang::l("面板保持显示").into());
+                }
+                control::TrayHintAction::Hide => {
+                    self.tray_hint = false;
+                    if self.use_tray() {
+                        if !self.cfg.tray_hint_seen {
+                            self.cfg.tray_hint_seen = true;
+                            config::save(&config::settings_path(), &self.cfg);
+                        }
+                        self.hide_panel(ctx);
+                        self.status = Some(
+                            crate::lang::l(
+                                "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
+                            )
+                            .into(),
+                        );
+                    } else {
+                        self.status = Some(
+                            crate::lang::l(
+                                "托盘不可用，面板保持显示：可把程序换到普通文件夹后重试，或用设置页的「打开任务栏设置」",
+                            )
+                            .into(),
+                        );
+                    }
+                }
+            }
         }
         if res.reload {
             self.reload_library(); // 里面已经 prune_state
@@ -1559,14 +1665,20 @@ impl LexideckApp {
         }
         if res.confirm_arm {
             if self.use_tray() {
-                // 托盘模式：面板的 ✕ 首击 = 收进托盘（不进入退出确认）
-                self.hide_panel(ctx);
-                self.status = Some(
-                    crate::lang::l(
-                        "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
-                    )
-                    .into(),
-                );
+                // 托盘模式：面板的 ✕ 首击 = 收进托盘（不进入退出确认）。
+                // 第一次先弹出图标位置提示，避免 Win11 把它折叠进 `^` 后看起来像程序消失。
+                if !self.cfg.tray_hint_seen {
+                    self.tray_hint = true;
+                    ctx.request_repaint();
+                } else {
+                    self.hide_panel(ctx);
+                    self.status = Some(
+                        crate::lang::l(
+                            "已收进托盘（图标在右下角 ^ 折叠区；右键唤回，或再次启动 Lexideck）",
+                        )
+                        .into(),
+                    );
+                }
             } else {
                 self.confirm_exit = true;
                 self.confirm_at = Some(Instant::now());
@@ -1874,13 +1986,10 @@ impl eframe::App for LexideckApp {
 
         let kind = ThemeKind::parse(&self.cfg.theme);
         let th = theme::get(kind);
-        if self.applied_theme != Some(kind) {
-            apply_panel_visuals(&ctx, kind);
-            self.applied_theme = Some(kind);
-        }
+        control::sync_appearance(&ctx, kind, self.cfg.corner_style);
 
         ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, control::skin_for(kind).bg);
+            .rect_filled(ui.max_rect(), 0.0, control::canvas_bg(kind));
 
         self.reconcile_floats(&ctx, &th);
         if let Some(n) = self.pending_show.take() {
@@ -1913,11 +2022,12 @@ impl eframe::App for LexideckApp {
         };
         let card_rows = self.build_card_rows();
         let plan_rows = self.build_plan_rows();
+        let preview = self.build_preview(&card_rows);
         let today_label = format!(
             "{:04}-{:02}-{:02}",
             self.today.0, self.today.1, self.today.2
         );
-        let conflict = self.conflict_view();
+        let conflict = crate::qa::conflict_from_env().or_else(|| self.conflict_view());
         let errors: Vec<String> = self
             .import_error
             .as_ref()
@@ -1951,6 +2061,17 @@ impl eframe::App for LexideckApp {
                 .map(|(i, n, w, o, nw)| (*i, *n, w.as_str(), o.as_str(), nw.as_str())),
             done: self.status.as_deref(),
         };
+        // 验收专用：仅在显式设置 LEXIDECK_QA_NAV_AT 时，在指定帧切页以捕捉真实动画中间帧。
+        // 该模式同时把 egui 时间固定为 60fps 的帧时，保证不同进程/机器抓到的中间帧可比。
+        if let Some((at, page)) = crate::qa::nav_at_from_env() {
+            if crate::qa::hidden() {
+                let fixed_time = self.qa_frame as f64 / 60.0;
+                ui.ctx().input_mut(|i| i.time = fixed_time);
+            }
+            if self.qa_frame == at {
+                self.panel.tab = page;
+            }
+        }
         let cx = control::Ctx {
             lib_label: library::LIB_NAME,
             total_entries: self.lib.words.len(),
@@ -1969,6 +2090,8 @@ impl eframe::App for LexideckApp {
             // 首次自检还没跑完（托盘刚建、外壳可能慢半拍）时按「就绪」显示设置页：
             // 这半秒里报「托盘不可用」会吓人，真正的失败会在自检里落定。
             tray_ready: self.tray_ready || self.tray_check_at.is_some(),
+            tray_hint: self.tray_hint || crate::qa::tray_hint_from_env(),
+            preview: preview.as_ref(),
         };
         let res = control::draw(ui, &mut self.cfg, &mut self.panel, &cx, rows);
         self.handle_control(&ctx, res);
@@ -1983,6 +2106,21 @@ impl eframe::App for LexideckApp {
         // 托盘自检重试」这类非交互刷新不会没人管；空闲约 0.5fps，实测停靠 8–10 秒
         // CPU 增量 0.02–0.11s（约 0.2–1.4% 单核，随帧对齐波动），旧实现 1Hz 心跳约 2.3%。
         ctx.request_repaint_after(Duration::from_millis(2000));
+
+        self.qa_frame = self.qa_frame.wrapping_add(1);
+        if let Some(shot) = self.qa_shot.as_ref() {
+            if self.qa_frame >= shot.after_frame {
+                let path = shot.path.clone();
+                ctx.request_screenshot(move |img| {
+                    let ok = crate::qa::save_png(&path, &img);
+                    crate::qa::print_and_exit(ok, &path);
+                });
+                self.qa_shot = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -2058,121 +2196,6 @@ fn fps_tick(ctx: &egui::Context, tag: &str) {
 struct FpsProbe {
     last: Option<std::time::Instant>,
     buf: String,
-}
-
-// ── 字体 / 视觉 ──
-
-/// 从系统加载字体（egui 自带字体不含 CJK 和多数音标字符）
-fn setup_fonts(cc: &eframe::CreationContext<'_>) {
-    egui_extras::install_image_loaders(&cc.egui_ctx);
-    let mut fonts = egui::FontDefinitions::default();
-    let cjk_candidates: [(&str, u32); 4] = [
-        ("C:\\Windows\\Fonts\\msyh.ttc", 0),
-        ("C:\\Windows\\Fonts\\msyh.ttf", 0),
-        ("C:\\Windows\\Fonts\\simhei.ttf", 0),
-        ("C:\\Windows\\Fonts\\simsun.ttc", 0),
-    ];
-    for (path, index) in cjk_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fd = egui::FontData::from_owned(bytes);
-            fd.index = index;
-            fonts.font_data.insert("cjk".to_owned(), fd.into());
-            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                fam.insert(0, "cjk".to_owned());
-            }
-            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                fam.push("cjk".to_owned());
-            }
-            break;
-        }
-    }
-    let mut ipa_pos = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .and_then(|f| f.iter().position(|n| n == "cjk"))
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    for (key, path) in [
-        ("ipa1", "C:\\Windows\\Fonts\\segoeui.ttf"),
-        ("ipa2", "C:\\Windows\\Fonts\\arial.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(key.to_owned(), egui::FontData::from_owned(bytes).into());
-            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                let at = ipa_pos.min(fam.len());
-                fam.insert(at, key.to_owned());
-                ipa_pos += 1;
-            }
-            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                fam.push(key.to_owned());
-            }
-        }
-    }
-    cc.egui_ctx.set_fonts(fonts);
-}
-
-/// 控制面板 egui 皮肤（跟随主题）
-fn apply_panel_visuals(ctx: &egui::Context, kind: ThemeKind) {
-    let s = control::skin_for(kind);
-    let mut v = if s.is_dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    v.panel_fill = s.bg;
-    v.window_fill = s.bg;
-    v.window_stroke = egui::Stroke::new(1.0, s.line);
-    v.override_text_color = Some(s.txt);
-    v.widgets.noninteractive.bg_fill = s.card;
-    v.widgets.inactive.weak_bg_fill = s.btn_bg;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, s.btn_line);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, s.txt);
-    v.widgets.hovered.weak_bg_fill = s.btn_hover;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, s.line2);
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, s.txt);
-    v.widgets.active.weak_bg_fill = s.btn_hover;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, s.txt);
-    let r = egui::CornerRadius::ZERO;
-    v.widgets.noninteractive.corner_radius = r;
-    v.widgets.inactive.corner_radius = r;
-    v.widgets.hovered.corner_radius = r;
-    v.widgets.active.corner_radius = r;
-    v.widgets.open.corner_radius = r;
-    v.selection.bg_fill = s.acc;
-    v.selection.stroke = egui::Stroke::new(1.0, s.acc_dark);
-    // 滚动条滑块的颜色：egui 在 foreground_color=false 时取 widgets.*.bg_fill。
-    // 默认浅色主题给的是中灰，而 floating 样式下用的是 fg_stroke（=正文色，近黑）——
-    // 在纯白面板上就是一条扎眼的黑条，这里显式指定成浅灰/雾青。
-    v.widgets.inactive.bg_fill = s.line2;
-    v.widgets.hovered.bg_fill = s.acc;
-    v.widgets.active.bg_fill = s.acc;
-    v.extreme_bg_color = s.bg; // 滚动条轨道：跟面板同色，等于不画
-    ctx.set_visuals(v);
-    // 触摸：把 egui 的「算点击」门槛放宽。
-    // 默认判据是 max_click_duration=0.8s / max_click_dist=6px（egui-0.36 input_state），
-    // 超过就不算点击（Released{click:None}）——教室一体机上「按重一点、手指滚一下」
-    // 会被当成拖拽而不是点击，表现为「点了没反应」。这里放宽到 2.5s / 12px：
-    // 本应用没有任何依赖「长按/拖拽 6px 内才算拖」的交互，放宽不会误触发。
-    ctx.options_mut(|o| {
-        o.input_options.max_click_duration = 2.5;
-        o.input_options.max_click_dist = 12.0;
-    });
-    // 滚动条：细、平时不显示、鼠标进到面板才淡淡露出、直接指向时才明显
-    // （egui 0.36 里没有 Context::style_mut，要用 all_styles_mut 改两套主题的 Style）
-    ctx.all_styles_mut(|st| {
-        let sc = &mut st.spacing.scroll;
-        // 关键：不要 floating。浮动滚动条是「压在内容上」的，会盖住右边那点文字
-        // 和元素边框（用户明确指出这个不行）。改成占自己一条道：内容自动让出
-        // bar_width + bar_inner_margin 的宽度，谁也不会被盖住。
-        sc.floating = false;
-        sc.foreground_color = false; // 滑块颜色走 widgets.*.bg_fill（上面设的浅灰/雾青）
-        sc.bar_width = 8.0;
-        sc.handle_min_length = 28.0;
-        sc.bar_inner_margin = 4.0;
-        sc.bar_outer_margin = 0.0;
-    });
 }
 
 #[cfg(test)]

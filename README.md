@@ -10,6 +10,20 @@
 > **架构原则**：程序只负责显示，内容全在外部文件里。
 > 老师给一份词表文件，它就照着显示；换内容 = 换文件，不用重新编译、不用改程序。
 
+> **2026-12-20 · 控制面板重构（CONTROL DECK）**：控制面板已换用
+> `eframe / egui 0.38.1 + shadcn-egui 0.10.1` 实装，融合 LATTICE 的浅色圆角卡片与
+> COMMAND DECK 的编号轨道/制图细节；新增「圆角 / 直角」切换与第四套「莱茵生命」主题。
+> 该主题在 2026-12-21 按参考图校准为**浅米纸底 `#ECE8E4` + 青柠点睛 `#A6DB24`**。
+> 2026-12-26 又补入一层真实控制面板动效：切页、侧轨、行反馈、计数滚动、主操作扫光与底栏反馈；
+> 并重导全部 23 张 release 截图与切页 GIF。动效不改业务状态，静息即停。
+> 以上改动随 **v0.3.0** 发布。
+> 截图、设计取舍、测试与产物指纹见 [`docs/control-deck/README.md`](docs/control-deck/README.md)。
+
+> **2026-12-27 · 托盘图标定位提示**：Windows 11 默认把新托盘图标收进 `^` 折叠区；首次关闭到托盘前
+> 现在会先说明图标位置，并提供「打开任务栏设置 / 暂不隐藏 / 收进托盘」三个选项（确认后只提示一次）。
+> 已复核最终 release 为未签名文件：在普通文件夹能正常登记托盘，Defender 实扫无威胁、无拦截记录；
+> 未关闭安全防护或添加自签名证书。详见 [`docs/control-deck/README.md`](docs/control-deck/README.md)。
+
 - 设计与调研记录：`Obsidian/Novawiki/concepts/教室单词悬浮窗-设计记录.md`
 - 技术路线调研报告：`Nova/07_报告/reports/教室一体机英语单词悬浮窗-技术路线调研-2026.09.17.md`
 - 最早的一句话想法：`IDEA.md`
@@ -38,12 +52,12 @@
 | `src/library.rs` | 主库读写、旧 `词表.json` 一次性升级、主库不可信标记 |
 | `src/import.rs` | 导入会话（解析 → 校验 → 分类 → 问冲突 → 提交）与结果清单 |
 | `src/card.rs` | 卡片内容与版式（六个区块，可关闭默认展示） |
-| `src/control.rs` | 控制面板 UI（四个板块 + 两种弹窗 + 离屏渲染测试） |
+| `src/control.rs` + `src/control/` | 控制面板 UI（实装版）：外壳、四页、两种弹窗、色板/主题/字体与无头事件测试 |
 | `src/app.rs` | 应用状态机 + 悬浮窗 viewport 管理 + 平铺 |
 | `src/float.rs` | 悬浮窗渲染（内容 + 入场动画覆盖层） |
 | `src/anim.rs` | 入场动画（flashing 节奏 / easeOutExpo / 状态机） |
 | `src/icons.rs` | 面板图标的矢量绘制（不依赖图片素材） |
-| `src/theme.rs` | 三套主题：纯白（默认）/ 浅青 / 黄黑 |
+| `src/theme.rs` | 四套浮窗词卡配色：纯白（默认）/ 浅青 / 黄黑 / 莱茵生命 |
 | `src/config.rs` | 设置读写（exe 同目录 `设置.txt`，写失败静默） |
 | `src/util.rs` | 宽容读文本（BOM / GBK）与文件时间戳 |
 | `src/window.rs` | 主窗口 / 悬浮窗 viewport 定义 |
@@ -57,7 +71,7 @@
 
 ```bash
 cargo run --release     # 控制面板 + 已启用的悬浮窗
-cargo test              # 83 个测试（含面板的离屏渲染测试、词表生成文档的示例校验）
+cargo test              # 108 个测试（含动效时序、面板无头事件级 UI 回归、色板对比度、配置往返与既有业务测试）
 ```
 
 数据都写在 exe 同目录：主库 `lexideck.json` + 设置 `设置.txt`。`设置.txt` 首次运行就会生成；
@@ -66,7 +80,7 @@ cargo test              # 83 个测试（含面板的离屏渲染测试、词表
 
 ## 技术选型（已定）
 
-Rust + **eframe / egui 0.36**（glow / OpenGL 后端），绿色单 exe。理由：只有 egui 把「无边框 + 逐像素透明 + 置顶 + 拖拽 + 运行时可切换鼠标穿透」全做成了现成 API，其余框架要么缺、要么得自己写 Win32。
+Rust + **eframe / egui 0.38.1**（glow / OpenGL 后端）+ **shadcn-egui 0.10.1**（仅控制面板组件与主题），绿色单 exe。理由：只有 egui 把「无边框 + 逐像素透明 + 置顶 + 拖拽 + 运行时可切换鼠标穿透」全做成了现成 API，其余框架要么缺、要么得自己写 Win32；面板层选 shadcn-egui 是因为它与现有 egui 状态机同栈、改造成本最低。
 
 ## 已经踩过并解决的坑
 
@@ -175,6 +189,16 @@ Rust + **eframe / egui 0.36**（glow / OpenGL 后端），绿色单 exe。理由
       - 应用侧不再自己猜原因：建完图标后**回问外壳**（改用 crate 的 `TrayIcon::rect()`，一次调用、
         带正确身份），确认到了才报「已注册」，没确认就如实报「图标没进通知区」+ 自动重试，
         并把诊断写进程序同目录的 `托盘诊断.log`（release 也写，`eprintln` 在发布版没人看得到）。
+    - **2026-12-27 复核（未签名 / SmartScreen / Defender）**：最终 release 的 Authenticode 状态是
+      `NotSigned`、文件没有 `Zone.Identifier`；Defender 实时保护开着、没有受控文件夹访问或 ASR 规则，
+      `MpCmdRun.exe -Scan -ScanType 3` 实扫该 exe 输出 `found no threats`（退出码 0），
+      Defender 事件日志也没有 lexideck 检出。把**同一份未签名 exe** 复制到 `%TEMP%` 的独立目录运行，
+      `托盘诊断.log` 只有创建记录、没有自检失败，`NotifyIconSettings` 出现对应 exe 路径条目；
+      图标就在 Win11 的 `^` 溢出面板里（实拍确认），左键点击可切换面板显隐，再次启动 exe 也能唤回。
+      所以**未签名不是托盘没出现的原因**：SmartScreen 只可能在带 MOTW 的下载文件启动前弹信誉提示，
+      不会在进程启动后拦截托盘注册。首次关闭现在会先显示定位提示，避免 Win11 的默认折叠看起来像
+      「程序关没了」。未签名版本若要在分发时减少 SmartScreen 启动提示，仍需可信代码签名证书与信誉积累，
+      这与本次托盘修复独立。
 
 11. **浮窗（卡片）也会挂在任务栏上**：与坑 9 同一根因 —— `with_taskbar(false)` 实测不生效
     （映射到 winit 的 `with_skip_taskbar`，走 `ITaskbarList::DeleteTab` 且时机在置可见之前；

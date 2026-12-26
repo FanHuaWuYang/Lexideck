@@ -1,7 +1,8 @@
-//! 三套配色主题（全部直角）：
+//! 四套浮窗词卡配色（词卡自身全部为直角 + 右侧色条）：
 //!   · 纯白   —— 暂定默认：白底 + 灰阶字 + 武陵青点缀（慕言 2026-09-25 指定"先用纯白"）
 //!   · 浅青   —— 武陵浅青底版本（预演页配色，回校实测对比用）
 //!   · 黄黑   —— 终末地官网风（深底荧光黄，备份）
+//!   · 莱茵生命 —— 浅米纸 + 墨黑 + 青柠点缀（明日方舟莱茵生命科研档案的配色致敬）
 //!
 //! 浅色两套的字色/线色直接取自 9-19 预演终稿；色块用中青绿 #668D82
 //! （预演页注释：浅底上淡青会"化掉"，必须深一档才闪得出来）。
@@ -13,6 +14,7 @@ pub enum ThemeKind {
     Plain,
     Wuling,
     Yellow,
+    Rhine,
 }
 
 impl ThemeKind {
@@ -21,6 +23,7 @@ impl ThemeKind {
             ThemeKind::Plain => "plain",
             ThemeKind::Wuling => "wuling",
             ThemeKind::Yellow => "yellow",
+            ThemeKind::Rhine => "rhine",
         }
     }
 
@@ -29,6 +32,7 @@ impl ThemeKind {
             ThemeKind::Plain => "纯白",
             ThemeKind::Wuling => "浅青",
             ThemeKind::Yellow => "黄黑",
+            ThemeKind::Rhine => "莱茵生命",
         }
     }
 
@@ -36,6 +40,7 @@ impl ThemeKind {
         match s.trim().to_lowercase().as_str() {
             "wuling" | "浅青" => ThemeKind::Wuling,
             "yellow" | "huang" | "黄黑" => ThemeKind::Yellow,
+            "rhine" | "rhine_lab" | "rhinelab" | "莱茵" | "莱茵生命" => ThemeKind::Rhine,
             _ => ThemeKind::Plain,
         }
     }
@@ -111,6 +116,22 @@ pub fn get(kind: ThemeKind) -> Theme {
             warn: Color32::from_rgb(0xFF, 0xD2, 0x4A),
             hover_bg: Color32::from_rgb(0x2C, 0x2C, 0x2C),
             is_light: false,
+        },
+        // 莱茵生命：底色取用户参考截图的浅米纸 #ECE8E4，强调青柠取 RHINE OS 的 #A6DB24。
+        // 大面积只铺纸与墨；青柠留在右侧色条，词性/变形等浅底文字用深橄榄绿保证可读。
+        ThemeKind::Rhine => Theme {
+            kind,
+            bg: Color32::from_rgb(0xEC, 0xE8, 0xE4),
+            fg: Color32::from_rgb(0x1B, 0x18, 0x13),
+            fg2: Color32::from_rgb(0x49, 0x42, 0x38),
+            fg3: Color32::from_rgb(0x69, 0x61, 0x54),
+            accent: Color32::from_rgb(0x4E, 0x6A, 0x06),
+            block: Color32::from_rgb(0xA6, 0xDB, 0x24),
+            on_block: Color32::from_rgb(0x1A, 0x18, 0x14),
+            line: Color32::from_rgb(0xD7, 0xD1, 0xC7),
+            warn: Color32::from_rgb(0x8F, 0x5B, 0x06),
+            hover_bg: Color32::from_rgb(0xE3, 0xDE, 0xD5),
+            is_light: true,
         },
     }
 }

@@ -503,13 +503,15 @@ pub fn show_touch_keyboard() -> bool {
 
 /// 主窗口（控制面板）—— 可缩放，最小尺寸保证四板块都排得下
 pub fn main_options(cfg: &Config) -> eframe::NativeOptions {
+    let visible = !crate::qa::hidden();
     let mut opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(MAIN_TITLE)
             .with_inner_size([cfg.window_w, cfg.window_h])
             .with_min_inner_size([720.0, 460.0]) // 比这个再小说明列就挤没了
             .with_resizable(true)
-            .with_decorations(false), // 自绘顶栏（深色+金黄设计的一部分）
+            .with_decorations(false) // 自绘顶栏（深色+金黄设计的一部分）
+            .with_visible(visible),
         ..Default::default()
     };
     // 垂直同步（设置项 vsync，默认开）：eframe 0.36 里它在 glow_options 里，
@@ -550,6 +552,10 @@ pub fn float_viewport(
         .with_active(false) // 出现时不抢焦点（PPT 要保持键盘焦点）
         .with_resizable(false) // 尺寸随内容，不允许手动拉伸
         .with_taskbar(false); // 不占任务栏
+    if crate::qa::hidden() {
+        // QA/CI：真实创建并渲染，但不映射到桌面，绝不打扰用户正在看的窗口。
+        b = b.with_visible(false);
+    }
     if let Some(p) = pos {
         b = b.with_position(p);
     }
